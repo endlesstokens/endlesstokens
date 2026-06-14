@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use eltk_adapters::ClaudeCodeAdapter;
+use std::{error::Error, fmt};
+
 use eltk_core::{
-    AdapterResult, ScanConfig, ScanExcludedUsageStats, ScanSourceStats, UsageAdapter, UsageRecord,
-    UsageSource,
+    AdapterError, AdapterResult, ScanConfig, ScanExcludedUsageStats, ScanSourceStats, UsageAdapter,
+    UsageRecord, UsageSource,
 };
+use eltk_store::{StoreError, StoreMutation, StoreResult, UsageStore};
 
 use crate::dedup::merge_claude_records;
 
@@ -14,6 +17,12 @@ pub struct CollectorScanResult {
     pub records: Vec<UsageRecord>,
     pub source_errors: Vec<CollectSourceError>,
     pub stats: CollectScanStats,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CollectorStoreResult {
+    pub scan: CollectorScanResult,
+    pub store: StoreMutation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +56,61 @@ impl CollectScanStats {
 pub fn collect_claude_records(config: &ScanConfig) -> AdapterResult<CollectorScanResult> {
     let adapter = ClaudeCodeAdapter::new();
     collect_records_with_adapter(&adapter, config, merge_claude_records)
+}
+
+pub fn collect_claude_records_into_store(
+    config: &ScanConfig,
+    store: &mut UsageStore,
+) -> CollectorResult<CollectorStoreResult> {
+    let scan = collect_claude_records(config)?;
+    let store = store_collected_records(&scan, store)?;
+
+    Ok(CollectorStoreResult { scan, store })
+}
+
+pub fn store_collected_records(
+    result: &CollectorScanResult,
+    store: &mut UsageStore,
+) -> StoreResult<StoreMutation> {
+    store.upsert_usage_records(&result.records)
+}
+
+pub type CollectorResult<T> = Result<T, CollectorError>;
+
+#[derive(Debug)]
+pub enum CollectorError {
+    Adapter(AdapterError),
+    Store(StoreError),
+}
+
+impl fmt::Display for CollectorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Adapter(error) => write!(f, "adapter error: {error}"),
+            Self::Store(error) => write!(f, "store error: {error}"),
+        }
+    }
+}
+
+impl Error for CollectorError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Adapter(error) => Some(error),
+            Self::Store(error) => Some(error),
+        }
+    }
+}
+
+impl From<AdapterError> for CollectorError {
+    fn from(error: AdapterError) -> Self {
+        Self::Adapter(error)
+    }
+}
+
+impl From<StoreError> for CollectorError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
 }
 
 fn collect_records_with_adapter<A, M>(
@@ -95,6 +159,7 @@ where
 mod tests {
     use super::*;
     use eltk_core::{AdapterError, SourceKind, UsageRecordSink};
+    use eltk_store::{StoreMutation, UsageStore};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -196,6 +261,102 @@ mod tests {
             3
         );
         assert_eq!(result.records.len(), 2);
+    }
+
+    #[test]
+    fn stores_collected_claude_records() {
+        let root = TestRoot::new("stores-collected");
+        root.write_jsonl(
+            "projects/example/session.jsonl",
+            [
+                streamed_record("msg-1", "req-1", 10, 1),
+                streamed_record("msg-1", "req-1", 25, 2),
+                streamed_record("msg-2", "req-2", 7, 3),
+            ]
+            .join("\n"),
+        );
+        let mut store = UsageStore::open_memory().unwrap();
+
+        let result = collect_claude_records_into_store(
+            &ScanConfig {
+                roots: vec![root.path().to_owned()],
+            },
+            &mut store,
+        )
+        .unwrap();
+
+        assert_eq!(result.scan.stats.records_seen, 3);
+        assert_eq!(result.scan.stats.records_after_merge, 2);
+        assert_eq!(
+            result.store,
+            StoreMutation {
+                inserted: 2,
+                updated: 0,
+            }
+        );
+        assert_eq!(store.usage_record_count().unwrap(), 2);
+        assert_eq!(store.list_usage_records().unwrap(), result.scan.records);
+    }
+
+    #[test]
+    fn repeated_collect_into_store_updates_existing_records() {
+        let root = TestRoot::new("stores-updates");
+        root.write_jsonl(
+            "projects/example/session.jsonl",
+            [
+                streamed_record("msg-1", "req-1", 10, 1),
+                streamed_record("msg-2", "req-2", 7, 2),
+            ]
+            .join("\n"),
+        );
+        let config = ScanConfig {
+            roots: vec![root.path().to_owned()],
+        };
+        let mut store = UsageStore::open_memory().unwrap();
+
+        let first = collect_claude_records_into_store(&config, &mut store).unwrap();
+        let second = collect_claude_records_into_store(&config, &mut store).unwrap();
+
+        assert_eq!(
+            first.store,
+            StoreMutation {
+                inserted: 2,
+                updated: 0,
+            }
+        );
+        assert_eq!(
+            second.store,
+            StoreMutation {
+                inserted: 0,
+                updated: 2,
+            }
+        );
+        assert_eq!(store.usage_record_count().unwrap(), 2);
+        assert_eq!(store.list_usage_records().unwrap(), second.scan.records);
+    }
+
+    #[test]
+    fn stores_existing_scan_result() {
+        let mut store = UsageStore::open_memory().unwrap();
+        let result = CollectorScanResult {
+            records: vec![test_record("msg-ok", "req-ok", 1)],
+            stats: CollectScanStats {
+                records_after_merge: 1,
+                ..CollectScanStats::default()
+            },
+            ..CollectorScanResult::default()
+        };
+
+        let mutation = store_collected_records(&result, &mut store).unwrap();
+
+        assert_eq!(
+            mutation,
+            StoreMutation {
+                inserted: 1,
+                updated: 0,
+            }
+        );
+        assert_eq!(store.list_usage_records().unwrap(), result.records);
     }
 
     #[test]
