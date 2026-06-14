@@ -9,7 +9,8 @@ cargo run -p eltk -- scan --root /path/to/claude --json
 ```
 
 Add `--include-excluded` when displayed totals should include synthetic and
-API-error rows.
+API-error rows. By default, scan records are also persisted to the configured
+SQLite store. Use `--no-store` for read-only JSON generation.
 
 ## Top-Level Shape
 
@@ -23,6 +24,7 @@ The current format version is `eltk_scan_v1`.
   "total_scope": "included records",
   "stats": {},
   "totals": {},
+  "store": {},
   "source_errors": []
 }
 ```
@@ -35,6 +37,7 @@ The current format version is `eltk_scan_v1`.
 | `total_scope` | Human-readable description of what `totals.displayed` contains. |
 | `stats` | Source and record counters for the scan. |
 | `totals` | Token and server-tool totals by scope. |
+| `store` | SQLite persistence status for this scan. |
 | `source_errors` | Source-level scan errors that did not stop the whole scan. |
 
 ## Stats
@@ -97,6 +100,27 @@ count those rows for their own reporting.
 Use `observed` when every local token bucket should be counted. Use `included`
 when only accepted assistant usage records should be counted. Use `displayed`
 when following the CLI mode selected by the user.
+
+## Store
+
+When storage is enabled, `store` includes the SQLite path and mutation counts:
+
+```json
+{
+  "enabled": true,
+  "path": "/path/to/endlesstokens.db",
+  "inserted_records": 1,
+  "updated_records": 0
+}
+```
+
+When storage is disabled, it is:
+
+```json
+{
+  "enabled": false
+}
+```
 
 ## Source Errors
 

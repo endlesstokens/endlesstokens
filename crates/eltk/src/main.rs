@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: MIT
 
-use std::{env, path::PathBuf, process};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process,
+};
 
-use eltk_collector::{CollectorScanResult, collect_claude_records};
+use eltk_collector::{
+    CollectorScanResult, collect_claude_records, collect_claude_records_into_store,
+};
 use eltk_core::{MeteredUsage, ScanConfig};
+use eltk_store::{StoreMutation, UsageStore};
+use serde::Deserialize;
 use serde_json::json;
 
 fn main() {
@@ -38,6 +46,9 @@ struct ScanOptions {
     roots: Vec<PathBuf>,
     include_excluded: bool,
     output_format: ScanOutputFormat,
+    config_path: Option<PathBuf>,
+    store_path: Option<PathBuf>,
+    no_store: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -45,6 +56,38 @@ enum ScanOutputFormat {
     #[default]
     Text,
     Json,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+struct FileConfig {
+    store: Option<FileStoreConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+struct FileStoreConfig {
+    enabled: Option<bool>,
+    path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct LoadedConfig {
+    config: FileConfig,
+    path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ResolvedStore {
+    Enabled(PathBuf),
+    Disabled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ScanStoreReport {
+    Stored {
+        path: PathBuf,
+        mutation: StoreMutation,
+    },
+    Disabled,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,6 +133,9 @@ fn parse_scan_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cl
     let mut roots = Vec::new();
     let mut include_excluded = false;
     let mut output_format = ScanOutputFormat::Text;
+    let mut config_path = None;
+    let mut store_path = None;
+    let mut no_store = false;
     let mut args = args.into_iter();
 
     while let Some(arg) = args.next() {
@@ -97,6 +143,23 @@ fn parse_scan_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cl
             "--help" | "-h" => return Ok(Command::ScanHelp),
             "--include-excluded" => include_excluded = true,
             "--json" => output_format = ScanOutputFormat::Json,
+            "--no-store" => no_store = true,
+            "--config" => {
+                let Some(path) = args.next() else {
+                    return Err(CliError::usage(
+                        "missing path after --config\ntry 'eltk scan --help'",
+                    ));
+                };
+                config_path = Some(PathBuf::from(path));
+            }
+            "--store" => {
+                let Some(path) = args.next() else {
+                    return Err(CliError::usage(
+                        "missing path after --store\ntry 'eltk scan --help'",
+                    ));
+                };
+                store_path = Some(PathBuf::from(path));
+            }
             "--root" | "-r" => {
                 let Some(root) = args.next() else {
                     return Err(CliError::usage(
@@ -108,6 +171,10 @@ fn parse_scan_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cl
             _ => {
                 if let Some(root) = arg.strip_prefix("--root=") {
                     roots.push(PathBuf::from(root));
+                } else if let Some(path) = arg.strip_prefix("--config=") {
+                    config_path = Some(PathBuf::from(path));
+                } else if let Some(path) = arg.strip_prefix("--store=") {
+                    store_path = Some(PathBuf::from(path));
                 } else {
                     return Err(CliError::usage(format!(
                         "unknown scan argument: {arg}\ntry 'eltk scan --help'"
@@ -117,22 +184,59 @@ fn parse_scan_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cl
         }
     }
 
+    if no_store && store_path.is_some() {
+        return Err(CliError::usage(
+            "--store and --no-store cannot be used together\ntry 'eltk scan --help'",
+        ));
+    }
+
     Ok(Command::Scan(ScanOptions {
         roots,
         include_excluded,
         output_format,
+        config_path,
+        store_path,
+        no_store,
     }))
 }
 
 fn run_scan(options: ScanOptions) -> Result<String, CliError> {
-    collect_claude_records(&ScanConfig {
+    let loaded_config = load_config(options.config_path.as_deref())?;
+    let store = resolve_store(&options, &loaded_config)?;
+    let config = ScanConfig {
         roots: options.roots,
+    };
+
+    let (result, store_report) = match store {
+        ResolvedStore::Enabled(path) => {
+            ensure_store_parent(&path)?;
+            let mut store = UsageStore::open(&path)
+                .map_err(|error| CliError::runtime(format!("failed to open store: {error}")))?;
+            let result = collect_claude_records_into_store(&config, &mut store)
+                .map_err(|error| CliError::runtime(format!("scan failed: {error}")))?;
+            (
+                result.scan,
+                ScanStoreReport::Stored {
+                    path,
+                    mutation: result.store,
+                },
+            )
+        }
+        ResolvedStore::Disabled => {
+            let result = collect_claude_records(&config)
+                .map_err(|error| CliError::runtime(format!("scan failed: {error}")))?;
+            (result, ScanStoreReport::Disabled)
+        }
+    };
+
+    Ok(match options.output_format {
+        ScanOutputFormat::Text => {
+            format_scan_report(&result, options.include_excluded, &store_report)
+        }
+        ScanOutputFormat::Json => {
+            format_scan_json_report(&result, options.include_excluded, &store_report)
+        }
     })
-    .map(|result| match options.output_format {
-        ScanOutputFormat::Text => format_scan_report(&result, options.include_excluded),
-        ScanOutputFormat::Json => format_scan_json_report(&result, options.include_excluded),
-    })
-    .map_err(|error| CliError::runtime(format!("scan failed: {error}")))
 }
 
 fn version_text(version: &str) -> String {
@@ -149,12 +253,127 @@ fn help_text(version: &str) -> String {
 
 fn scan_help_text() -> String {
     format!(
-        "{program} scan\n\nScan Claude Code usage records.\n\nUsage: {program} scan [OPTIONS]\n\nOptions:\n  -r, --root <PATH>    Scan a Claude config root or projects directory\n      --include-excluded Include synthetic/API-error rows in displayed totals\n      --json           Print machine-readable JSON\n  -h, --help           Print help",
+        "{program} scan\n\nScan Claude Code usage records.\n\nUsage: {program} scan [OPTIONS]\n\nOptions:\n  -r, --root <PATH>    Scan a Claude config root or projects directory\n      --config <PATH>  Read configuration from a TOML file\n      --store <PATH>   Store scan records in this SQLite database\n      --no-store       Do not write scan records to SQLite\n      --include-excluded Include synthetic/API-error rows in displayed totals\n      --json           Print machine-readable JSON\n  -h, --help           Print help",
         program = eltk_core::CLI_NAME
     )
 }
 
-fn format_scan_report(result: &CollectorScanResult, include_excluded: bool) -> String {
+fn load_config(explicit_path: Option<&Path>) -> Result<LoadedConfig, CliError> {
+    let Some(path) = explicit_path
+        .map(Path::to_path_buf)
+        .or_else(env_config_path)
+        .or_else(default_config_path)
+    else {
+        return Ok(LoadedConfig::default());
+    };
+
+    if explicit_path.is_none() && env::var_os("ELTK_CONFIG").is_none() && !path.exists() {
+        return Ok(LoadedConfig::default());
+    }
+
+    let content = fs::read_to_string(&path).map_err(|error| {
+        CliError::runtime(format!("failed to read config {}: {error}", path.display()))
+    })?;
+    let config = toml::from_str(&content).map_err(|error| {
+        CliError::runtime(format!(
+            "failed to parse config {}: {error}",
+            path.display()
+        ))
+    })?;
+
+    Ok(LoadedConfig {
+        config,
+        path: Some(path),
+    })
+}
+
+fn resolve_store(
+    options: &ScanOptions,
+    loaded_config: &LoadedConfig,
+) -> Result<ResolvedStore, CliError> {
+    if options.no_store {
+        return Ok(ResolvedStore::Disabled);
+    }
+
+    if let Some(path) = &options.store_path {
+        return Ok(ResolvedStore::Enabled(path.clone()));
+    }
+
+    let store_config = loaded_config.config.store.as_ref();
+    if store_config.and_then(|store| store.enabled) == Some(false) {
+        return Ok(ResolvedStore::Disabled);
+    }
+
+    if let Some(path) = store_config.and_then(|store| store.path.as_ref()) {
+        return Ok(ResolvedStore::Enabled(resolve_config_relative_path(
+            path,
+            loaded_config.path.as_deref(),
+        )));
+    }
+
+    default_store_path().map(ResolvedStore::Enabled).ok_or_else(|| {
+        CliError::runtime(
+            "could not determine default store path; set --store, set [store].path, or use --no-store",
+        )
+    })
+}
+
+fn resolve_config_relative_path(path: &Path, config_path: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_owned();
+    }
+
+    config_path
+        .and_then(Path::parent)
+        .map(|parent| parent.join(path))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn ensure_store_parent(path: &Path) -> Result<(), CliError> {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+
+    fs::create_dir_all(parent).map_err(|error| {
+        CliError::runtime(format!(
+            "failed to create store directory {}: {error}",
+            parent.display()
+        ))
+    })
+}
+
+fn env_config_path() -> Option<PathBuf> {
+    env::var_os("ELTK_CONFIG").map(PathBuf::from)
+}
+
+fn default_config_path() -> Option<PathBuf> {
+    config_home().map(|path| path.join("endlesstokens").join("config.toml"))
+}
+
+fn default_store_path() -> Option<PathBuf> {
+    data_home().map(|path| path.join("endlesstokens").join("endlesstokens.db"))
+}
+
+fn config_home() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+}
+
+fn data_home() -> Option<PathBuf> {
+    env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+}
+
+fn format_scan_report(
+    result: &CollectorScanResult,
+    include_excluded: bool,
+    store: &ScanStoreReport,
+) -> String {
     let summary = ScanReportSummary::from_result(result, include_excluded);
     let mut output = format!(
         "Claude Code scan\n\
@@ -182,7 +401,8 @@ fn format_scan_report(result: &CollectorScanResult, include_excluded: bool) -> S
          api error records: {}\n\
          api error total tokens: {}\n\
          observed total tokens: {}\n\
-         observed bucket tokens: {}",
+         observed bucket tokens: {}\n\
+         {}",
         result.stats.sources_discovered,
         result.stats.sources_scanned,
         result.stats.records_seen,
@@ -207,7 +427,8 @@ fn format_scan_report(result: &CollectorScanResult, include_excluded: bool) -> S
         result.stats.excluded_usage.api_error_records,
         summary.api_error.total_tokens,
         summary.observed.total_tokens,
-        summary.observed.bucket_tokens
+        summary.observed.bucket_tokens,
+        format_store_report(store)
     );
 
     if !result.source_errors.is_empty() {
@@ -224,7 +445,11 @@ fn format_scan_report(result: &CollectorScanResult, include_excluded: bool) -> S
     output
 }
 
-fn format_scan_json_report(result: &CollectorScanResult, include_excluded: bool) -> String {
+fn format_scan_json_report(
+    result: &CollectorScanResult,
+    include_excluded: bool,
+    store: &ScanStoreReport,
+) -> String {
     let summary = ScanReportSummary::from_result(result, include_excluded);
     let source_errors = result
         .source_errors
@@ -260,6 +485,7 @@ fn format_scan_json_report(result: &CollectorScanResult, include_excluded: bool)
             "api_error": scan_totals_json(summary.api_error),
             "observed": scan_totals_json(summary.observed),
         },
+        "store": scan_store_json(store),
         "source_errors": source_errors,
     });
 
@@ -278,6 +504,35 @@ fn scan_totals_json(totals: ScanTotals) -> serde_json::Value {
         "extra_reported_tokens": totals.extra_total_tokens,
         "server_tool_requests": totals.server_tool_requests,
     })
+}
+
+fn format_store_report(store: &ScanStoreReport) -> String {
+    match store {
+        ScanStoreReport::Stored { path, mutation } => format!(
+            "store: enabled\n\
+             store path: {}\n\
+             store inserted records: {}\n\
+             store updated records: {}",
+            path.display(),
+            mutation.inserted,
+            mutation.updated
+        ),
+        ScanStoreReport::Disabled => "store: disabled".to_owned(),
+    }
+}
+
+fn scan_store_json(store: &ScanStoreReport) -> serde_json::Value {
+    match store {
+        ScanStoreReport::Stored { path, mutation } => json!({
+            "enabled": true,
+            "path": path.to_string_lossy(),
+            "inserted_records": mutation.inserted,
+            "updated_records": mutation.updated,
+        }),
+        ScanStoreReport::Disabled => json!({
+            "enabled": false,
+        }),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -409,7 +664,13 @@ mod tests {
         ServerToolUsage, SourceKind, SourceProvenance, Timestamp, TokenUsage, UsageActor,
         UsageContext, UsageRecord, UsageRecordParts, UsageSource,
     };
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::Path,
+        process,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[test]
     fn formats_version_text() {
@@ -432,6 +693,9 @@ mod tests {
 
         assert!(help.contains("eltk scan"));
         assert!(help.contains("-r, --root <PATH>"));
+        assert!(help.contains("--config <PATH>"));
+        assert!(help.contains("--store <PATH>"));
+        assert!(help.contains("--no-store"));
         assert!(help.contains("--include-excluded"));
         assert!(help.contains("--json"));
     }
@@ -458,6 +722,9 @@ mod tests {
                 ],
                 include_excluded: false,
                 output_format: ScanOutputFormat::Text,
+                config_path: None,
+                store_path: None,
+                no_store: false,
             })
         );
     }
@@ -472,6 +739,9 @@ mod tests {
                 roots: Vec::new(),
                 include_excluded: true,
                 output_format: ScanOutputFormat::Text,
+                config_path: None,
+                store_path: None,
+                no_store: false,
             })
         );
     }
@@ -486,6 +756,58 @@ mod tests {
                 roots: Vec::new(),
                 include_excluded: false,
                 output_format: ScanOutputFormat::Json,
+                config_path: None,
+                store_path: None,
+                no_store: false,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_scan_storage_options() {
+        let command = parse_command([
+            "scan".to_owned(),
+            "--config".to_owned(),
+            "/tmp/eltk.toml".to_owned(),
+            "--store=/tmp/usage.db".to_owned(),
+            "--no-store".to_owned(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(command.exit_code, 2);
+        assert!(command.message.contains("--store and --no-store"));
+
+        let command = parse_command([
+            "scan".to_owned(),
+            "--config=/tmp/eltk.toml".to_owned(),
+            "--store".to_owned(),
+            "/tmp/usage.db".to_owned(),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            command,
+            Command::Scan(ScanOptions {
+                roots: Vec::new(),
+                include_excluded: false,
+                output_format: ScanOutputFormat::Text,
+                config_path: Some(PathBuf::from("/tmp/eltk.toml")),
+                store_path: Some(PathBuf::from("/tmp/usage.db")),
+                no_store: false,
+            })
+        );
+
+        let command = parse_command(["scan".to_owned(), "--no-store".to_owned()]).unwrap();
+
+        assert_eq!(
+            command,
+            Command::Scan(ScanOptions {
+                roots: Vec::new(),
+                include_excluded: false,
+                output_format: ScanOutputFormat::Text,
+                config_path: None,
+                store_path: None,
+                no_store: true,
             })
         );
     }
@@ -537,7 +859,7 @@ mod tests {
             },
         };
 
-        let report = format_scan_report(&result, false);
+        let report = format_scan_report(&result, false, &ScanStoreReport::Disabled);
 
         assert!(report.contains("sources discovered: 2"));
         assert!(report.contains("records after merge: 1"));
@@ -561,6 +883,7 @@ mod tests {
         assert!(report.contains("api error total tokens: 9"));
         assert!(report.contains("observed total tokens: 39"));
         assert!(report.contains("observed bucket tokens: 36"));
+        assert!(report.contains("store: disabled"));
         assert!(report.contains("source errors:\n  bad.jsonl: permission denied"));
     }
 
@@ -586,7 +909,7 @@ mod tests {
             ..CollectorScanResult::default()
         };
 
-        let report = format_scan_report(&result, true);
+        let report = format_scan_report(&result, true, &ScanStoreReport::Disabled);
 
         assert!(report.contains("total token scope: included + excluded rows"));
         assert!(report.contains("total tokens: 34"));
@@ -634,7 +957,7 @@ mod tests {
             },
         };
 
-        let report = format_scan_json_report(&result, false);
+        let report = format_scan_json_report(&result, false, &ScanStoreReport::Disabled);
         let value: serde_json::Value = serde_json::from_str(&report).unwrap();
 
         assert_eq!(value["format"], "eltk_scan_v1");
@@ -649,8 +972,28 @@ mod tests {
         assert_eq!(value["totals"]["observed"]["bucket_tokens"], 36);
         assert_eq!(value["totals"]["synthetic"]["total_tokens"], 5);
         assert_eq!(value["totals"]["api_error"]["total_tokens"], 9);
+        assert_eq!(value["store"]["enabled"], false);
         assert_eq!(value["source_errors"][0]["source"], "bad.jsonl");
         assert_eq!(value["source_errors"][0]["message"], "permission denied");
+    }
+
+    #[test]
+    fn formats_scan_json_report_with_enabled_store() {
+        let store = ScanStoreReport::Stored {
+            path: PathBuf::from("/tmp/usage.db"),
+            mutation: StoreMutation {
+                inserted: 2,
+                updated: 1,
+            },
+        };
+
+        let report = format_scan_json_report(&CollectorScanResult::default(), false, &store);
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+
+        assert_eq!(value["store"]["enabled"], true);
+        assert_eq!(value["store"]["path"], "/tmp/usage.db");
+        assert_eq!(value["store"]["inserted_records"], 2);
+        assert_eq!(value["store"]["updated_records"], 1);
     }
 
     #[test]
@@ -683,11 +1026,82 @@ mod tests {
             ..CollectorScanResult::default()
         };
 
-        let report = format_scan_json_report(&result, false);
+        let report = format_scan_json_report(&result, false, &ScanStoreReport::Disabled);
         let value: serde_json::Value = serde_json::from_str(&report).unwrap();
 
         assert_eq!(value["source_errors"][0]["source"], "bad-\u{FFFD}.jsonl");
         assert_eq!(value["source_errors"][0]["message"], "permission denied");
+    }
+
+    #[test]
+    fn scan_store_option_persists_records() {
+        let temp = TestDir::new("scan-store-option");
+        let db_path = temp.path().join("usage.db");
+        let output = run([
+            "scan".to_owned(),
+            "--root".to_owned(),
+            fixture_path("scan-json/claude")
+                .to_string_lossy()
+                .into_owned(),
+            "--store".to_owned(),
+            db_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        assert!(output.contains("store: enabled"));
+        assert!(output.contains(&format!("store path: {}", db_path.display())));
+        assert!(output.contains("store inserted records: 2"));
+        assert!(output.contains("store updated records: 0"));
+        assert!(db_path.exists());
+    }
+
+    #[test]
+    fn scan_config_path_enables_relative_store_path_by_default() {
+        let temp = TestDir::new("scan-config-store");
+        let config_path = temp.path().join("config.toml");
+        fs::write(&config_path, "[store]\npath = \"data/endlesstokens.db\"\n").unwrap();
+        let db_path = temp.path().join("data/endlesstokens.db");
+
+        let output = run([
+            "scan".to_owned(),
+            "--root".to_owned(),
+            fixture_path("scan-json/claude")
+                .to_string_lossy()
+                .into_owned(),
+            "--config".to_owned(),
+            config_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        assert!(output.contains("store: enabled"));
+        assert!(output.contains(&format!("store path: {}", db_path.display())));
+        assert!(db_path.exists());
+    }
+
+    #[test]
+    fn scan_config_can_disable_storage() {
+        let temp = TestDir::new("scan-config-no-store");
+        let config_path = temp.path().join("config.toml");
+        let db_path = temp.path().join("usage.db");
+        fs::write(
+            &config_path,
+            "[store]\nenabled = false\npath = \"usage.db\"\n",
+        )
+        .unwrap();
+
+        let output = run([
+            "scan".to_owned(),
+            "--root".to_owned(),
+            fixture_path("scan-json/claude")
+                .to_string_lossy()
+                .into_owned(),
+            "--config".to_owned(),
+            config_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        assert!(output.contains("store: disabled"));
+        assert!(!db_path.exists());
     }
 
     #[test]
@@ -722,6 +1136,7 @@ mod tests {
             "--root".to_owned(),
             root.to_string_lossy().into_owned(),
             "--json".to_owned(),
+            "--no-store".to_owned(),
         ];
         if include_excluded {
             args.push("--include-excluded".to_owned());
@@ -742,6 +1157,32 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join(relative_path)
+    }
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let path = env::temp_dir().join(format!("eltk-{name}-{}-{unique}", process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 
     fn test_record() -> UsageRecord {

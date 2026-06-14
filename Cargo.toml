@@ -23,6 +23,8 @@ readme = "README.md"
 
 [workspace.dependencies]
 rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 [profile.release]
 lto = "thin"

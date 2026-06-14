@@ -29,18 +29,23 @@ EndlessTokens does not currently bundle third-party source code.
 - [serde_core](https://crates.io/crates/serde_core) - MIT OR Apache-2.0
 - [serde_derive](https://crates.io/crates/serde_derive) - MIT OR Apache-2.0
 - [serde_json](https://crates.io/crates/serde_json) - MIT OR Apache-2.0
+- [serde_spanned](https://crates.io/crates/serde_spanned) - MIT OR Apache-2.0
 - [shlex](https://crates.io/crates/shlex) - MIT OR Apache-2.0
 - [smallvec](https://crates.io/crates/smallvec) - MIT OR Apache-2.0
 - [sqlite-wasm-rs](https://crates.io/crates/sqlite-wasm-rs) - MIT
 - [syn](https://crates.io/crates/syn) - MIT OR Apache-2.0
 - [thiserror](https://crates.io/crates/thiserror) - MIT OR Apache-2.0
 - [thiserror-impl](https://crates.io/crates/thiserror-impl) - MIT OR Apache-2.0
+- [toml](https://crates.io/crates/toml) - MIT OR Apache-2.0
+- [toml_datetime](https://crates.io/crates/toml_datetime) - MIT OR Apache-2.0
+- [toml_parser](https://crates.io/crates/toml_parser) - MIT OR Apache-2.0
 - [unicode-ident](https://crates.io/crates/unicode-ident) - (MIT OR Apache-2.0) AND Unicode-3.0
 - [vcpkg](https://crates.io/crates/vcpkg) - MIT OR Apache-2.0
 - [wasm-bindgen](https://crates.io/crates/wasm-bindgen) - MIT OR Apache-2.0
 - [wasm-bindgen-macro](https://crates.io/crates/wasm-bindgen-macro) - MIT OR Apache-2.0
 - [wasm-bindgen-macro-support](https://crates.io/crates/wasm-bindgen-macro-support) - MIT OR Apache-2.0
 - [wasm-bindgen-shared](https://crates.io/crates/wasm-bindgen-shared) - MIT OR Apache-2.0
+- [winnow](https://crates.io/crates/winnow) - MIT
 - [zmij](https://crates.io/crates/zmij) - MIT
 
 ## Prior Art And Credits
