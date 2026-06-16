@@ -30,7 +30,9 @@ By default, `scan` persists merged usage records to a local SQLite database at
 Use `--store <PATH>` to choose a database for a scan, `--no-store` for a
 read-only scan, or `--config <PATH>` to read `[store]` settings from TOML.
 Use `report --store <PATH>` or `report --config <PATH>` to read totals from a
-specific store. `report` does not create a missing database.
+specific store. `report --from <DATE> --to <DATE> --model <MODEL>` narrows the
+stored rows before totals are calculated. `report` does not create a missing
+database.
 
 By default, `scan` excludes synthetic and API-error rows from displayed totals
 and reports their token buckets separately. Use `--include-excluded` when you
