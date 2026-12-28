@@ -36,6 +36,11 @@ specific store. `report --from <DATE> --to <DATE> --model <MODEL>` narrows the
 stored rows before totals are calculated. `report` does not create a missing
 database.
 
+Repeated scans into the same database read only the lines added since the last
+scan, and their totals cover only those lines. A transcript that was replaced,
+truncated, or changed near the last read position is read again in full. Use
+`report` for stored totals.
+
 By default, `scan` excludes synthetic and API-error rows from displayed totals
 and reports their token buckets separately. Use `--include-excluded` when you
 want displayed totals to include those observed rows, such as subscription

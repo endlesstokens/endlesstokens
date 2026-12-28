@@ -177,6 +177,7 @@ fn format_scan_report(
         "Claude Code scan\n\
          sources discovered: {}\n\
          sources scanned: {}\n\
+         sources resumed: {}\n\
          records seen: {}\n\
          records emitted: {}\n\
          records after merge: {}\n\
@@ -204,6 +205,7 @@ fn format_scan_report(
          {}",
         result.stats.sources_discovered,
         result.stats.sources_scanned,
+        result.stats.sources_resumed,
         result.stats.records_seen,
         result.stats.records_emitted,
         result.stats.records_after_merge,
@@ -230,6 +232,13 @@ fn format_scan_report(
         CostTotals::from_records(&result.records),
         format_store_report(store)
     );
+
+    if result.stats.sources_resumed > 0 {
+        output.push_str(&format!(
+            "\nnote: totals cover only data added since the last scan; run '{} report' for stored totals",
+            eltk_core::CLI_NAME
+        ));
+    }
 
     if !result.source_errors.is_empty() {
         output.push_str("\nsource errors:");
@@ -269,6 +278,7 @@ fn format_scan_json_report(
         "stats": {
             "sources_discovered": result.stats.sources_discovered,
             "sources_scanned": result.stats.sources_scanned,
+            "sources_resumed": result.stats.sources_resumed,
             "records_seen": result.stats.records_seen,
             "records_emitted": result.stats.records_emitted,
             "records_after_merge": result.stats.records_after_merge,
@@ -299,10 +309,12 @@ fn format_store_report(store: &ScanStoreReport) -> String {
             "store: enabled\n\
              store path: {}\n\
              store inserted records: {}\n\
-             store updated records: {}",
+             store updated records: {}\n\
+             store removed duplicate records: {}",
             path.display(),
             mutation.inserted,
-            mutation.updated
+            mutation.updated,
+            mutation.removed
         ),
         ScanStoreReport::Disabled => "store: disabled".to_owned(),
     }
@@ -315,6 +327,7 @@ fn scan_store_json(store: &ScanStoreReport) -> serde_json::Value {
             "path": path.to_string_lossy(),
             "inserted_records": mutation.inserted,
             "updated_records": mutation.updated,
+            "removed_records": mutation.removed,
         }),
         ScanStoreReport::Disabled => json!({
             "enabled": false,
@@ -367,7 +380,7 @@ mod tests {
     use crate::{parse_command, run, test_support::*};
     use eltk_collector::{CollectScanStats, CollectSourceError};
     use eltk_core::{MeteredUsage, ScanExcludedUsageStats, SourceKind, TokenUsage, UsageSource};
-    use std::fs;
+    use std::{collections::BTreeMap, fs};
 
     #[test]
     fn scan_help_lists_root_option() {
@@ -511,9 +524,11 @@ mod tests {
                 source: UsageSource::new(SourceKind::ClaudeCodeJsonl, "bad.jsonl"),
                 message: "permission denied".to_owned(),
             }],
+            cursors: BTreeMap::new(),
             stats: CollectScanStats {
                 sources_discovered: 2,
                 sources_scanned: 2,
+                sources_resumed: 0,
                 records_seen: 4,
                 records_emitted: 1,
                 records_after_merge: 1,
@@ -610,9 +625,11 @@ mod tests {
                 source: UsageSource::new(SourceKind::ClaudeCodeJsonl, "bad.jsonl"),
                 message: "permission denied".to_owned(),
             }],
+            cursors: BTreeMap::new(),
             stats: CollectScanStats {
                 sources_discovered: 2,
                 sources_scanned: 2,
+                sources_resumed: 0,
                 records_seen: 4,
                 records_emitted: 1,
                 records_after_merge: 1,
@@ -667,6 +684,7 @@ mod tests {
             mutation: StoreMutation {
                 inserted: 2,
                 updated: 1,
+                removed: 3,
             },
         };
 
@@ -677,6 +695,7 @@ mod tests {
         assert_eq!(value["store"]["path"], "/tmp/usage.db");
         assert_eq!(value["store"]["inserted_records"], 2);
         assert_eq!(value["store"]["updated_records"], 1);
+        assert_eq!(value["store"]["removed_records"], 3);
     }
 
     #[test]
@@ -751,6 +770,27 @@ mod tests {
         assert!(output.contains("store inserted records: 2"));
         assert!(output.contains("store updated records: 0"));
         assert!(db_path.exists());
+    }
+
+    #[test]
+    fn repeated_scan_reports_resumed_sources() {
+        let temp = TestDir::new("scan-resumed");
+        let root = fixture_path("scan-json/claude");
+        let args = [
+            "scan".to_owned(),
+            format!("--root={}", root.display()),
+            format!("--store={}", temp.path().join("usage.db").display()),
+        ];
+
+        let first = run(args.clone()).unwrap();
+        let second = run(args).unwrap();
+
+        assert!(first.contains("sources resumed: 0"));
+        assert!(!first.contains("run 'eltk report'"));
+        assert!(second.contains("sources resumed: 1"));
+        assert!(second.contains("records seen: 0"));
+        assert!(second.contains("store updated records: 0"));
+        assert!(second.contains("run 'eltk report' for stored totals"));
     }
 
     #[test]

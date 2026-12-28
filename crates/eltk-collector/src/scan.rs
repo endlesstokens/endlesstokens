@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use eltk_adapters::ClaudeCodeAdapter;
-use std::{error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt, path::PathBuf};
 
 use eltk_core::{
-    AdapterError, AdapterResult, ScanConfig, ScanExcludedUsageStats, ScanSourceStats, UsageAdapter,
-    UsageRecord, UsageSource, price_record,
+    AdapterError, AdapterResult, AgentId, ScanConfig, ScanExcludedUsageStats, ScanSourceStats,
+    SourceCursor, UsageAdapter, UsageRecord, UsageSource, price_record,
 };
 use eltk_store::{StoreError, StoreMutation, StoreResult, UsageStore};
 
@@ -16,6 +16,7 @@ pub struct CollectorScanResult {
     pub sources: Vec<UsageSource>,
     pub records: Vec<UsageRecord>,
     pub source_errors: Vec<CollectSourceError>,
+    pub cursors: BTreeMap<PathBuf, SourceCursor>,
     pub stats: CollectScanStats,
 }
 
@@ -35,6 +36,7 @@ pub struct CollectSourceError {
 pub struct CollectScanStats {
     pub sources_discovered: u64,
     pub sources_scanned: u64,
+    pub sources_resumed: u64,
     pub records_seen: u64,
     pub records_emitted: u64,
     pub records_after_merge: u64,
@@ -62,7 +64,15 @@ pub fn collect_claude_records_into_store(
     config: &ScanConfig,
     store: &mut UsageStore,
 ) -> CollectorResult<CollectorStoreResult> {
-    let scan = collect_claude_records(config)?;
+    let adapter = ClaudeCodeAdapter::new();
+    let sources = adapter.discover(config)?;
+    let mut cursors = BTreeMap::new();
+    for source in &sources {
+        if let Some(cursor) = store.source_cursor(&adapter.id(), &source.path)? {
+            cursors.insert(source.path.clone(), cursor);
+        }
+    }
+    let scan = collect_sources(&adapter, sources, &cursors, merge_claude_records);
     let store = store_collected_records(&scan, store)?;
 
     Ok(CollectorStoreResult { scan, store })
@@ -72,7 +82,12 @@ pub fn store_collected_records(
     result: &CollectorScanResult,
     store: &mut UsageStore,
 ) -> StoreResult<StoreMutation> {
-    store.upsert_usage_records(&result.records)
+    store.merge_usage_records(
+        &AgentId::claude_code(),
+        &result.records,
+        &result.cursors,
+        merge_claude_records,
+    )
 }
 
 pub type CollectorResult<T> = Result<T, CollectorError>;
@@ -123,16 +138,42 @@ where
     M: FnOnce(Vec<UsageRecord>) -> Vec<UsageRecord>,
 {
     let sources = adapter.discover(config)?;
+    Ok(collect_sources(
+        adapter,
+        sources,
+        &BTreeMap::new(),
+        merge_records,
+    ))
+}
+
+fn collect_sources<A, M>(
+    adapter: &A,
+    sources: Vec<UsageSource>,
+    previous_cursors: &BTreeMap<PathBuf, SourceCursor>,
+    merge_records: M,
+) -> CollectorScanResult
+where
+    A: UsageAdapter,
+    M: FnOnce(Vec<UsageRecord>) -> Vec<UsageRecord>,
+{
     let mut stats = CollectScanStats {
         sources_discovered: sources.len() as u64,
         ..CollectScanStats::default()
     };
     let mut records = Vec::new();
     let mut source_errors = Vec::new();
+    let mut cursors = BTreeMap::new();
 
     for source in &sources {
-        match adapter.scan_source(source, &mut records) {
-            Ok(source_stats) => stats.add_source_stats(source_stats),
+        let previous_cursor = previous_cursors.get(&source.path);
+        match adapter.resume_source(source, previous_cursor, &mut records) {
+            Ok(scan) => {
+                stats.add_source_stats(scan.stats);
+                stats.sources_resumed += u64::from(scan.resumed);
+                if let Some(cursor) = scan.cursor {
+                    cursors.insert(source.path.clone(), cursor);
+                }
+            }
             Err(error) => {
                 stats.sources_scanned += 1;
                 stats.warnings += 1;
@@ -148,12 +189,13 @@ where
     records.iter_mut().for_each(price_record);
     stats.records_after_merge = records.len() as u64;
 
-    Ok(CollectorScanResult {
+    CollectorScanResult {
         sources,
         records,
         source_errors,
+        cursors,
         stats,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -329,6 +371,7 @@ mod tests {
             StoreMutation {
                 inserted: 2,
                 updated: 0,
+                removed: 0,
             }
         );
         assert_eq!(store.usage_record_count().unwrap(), 2);
@@ -336,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_collect_into_store_updates_existing_records() {
+    fn repeated_collect_into_store_reads_only_unfinished_lines() {
         let root = TestRoot::new("stores-updates");
         root.write_jsonl(
             "projects/example/session.jsonl",
@@ -359,17 +402,136 @@ mod tests {
             StoreMutation {
                 inserted: 2,
                 updated: 0,
+                removed: 0,
             }
         );
         assert_eq!(
             second.store,
             StoreMutation {
                 inserted: 0,
-                updated: 2,
+                updated: 0,
+                removed: 0,
             }
         );
-        assert_eq!(store.usage_record_count().unwrap(), 2);
-        assert_eq!(store.list_usage_records().unwrap(), second.scan.records);
+        assert_eq!(second.scan.stats.sources_resumed, 1);
+        assert_eq!(second.scan.stats.records_seen, 1);
+        assert_eq!(store.list_usage_records().unwrap(), first.scan.records);
+    }
+
+    #[test]
+    fn appended_lines_merge_with_stored_records() {
+        let root = TestRoot::new("cursor-append");
+        let session = "projects/example/session.jsonl";
+        let config = ScanConfig {
+            roots: vec![root.path().to_owned()],
+        };
+        let mut store = UsageStore::open_memory().unwrap();
+        root.write_jsonl(
+            session,
+            [
+                streamed_record("msg-1", "req-1", 10, 1),
+                streamed_record("msg-2", "req-2", 50, 2),
+                String::new(),
+            ]
+            .join("\n"),
+        );
+        collect_claude_records_into_store(&config, &mut store).unwrap();
+
+        root.append_jsonl(
+            session,
+            &[
+                streamed_record("msg-1", "req-1", 25, 3),
+                streamed_record("msg-2", "req-2", 5, 4),
+                streamed_record("msg-3", "req-3", 7, 5),
+                String::new(),
+            ]
+            .join("\n"),
+        );
+        let result = collect_claude_records_into_store(&config, &mut store).unwrap();
+
+        assert_eq!(result.scan.stats.records_seen, 3);
+        assert_eq!(
+            result.store,
+            StoreMutation {
+                inserted: 1,
+                updated: 1,
+                removed: 0,
+            }
+        );
+        assert_eq!(
+            stored_totals(&store),
+            [
+                ("req-1".to_owned(), 25),
+                ("req-2".to_owned(), 50),
+                ("req-3".to_owned(), 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn replays_in_later_scans_are_not_counted_twice() {
+        let root = TestRoot::new("cursor-replays");
+        let config = ScanConfig {
+            roots: vec![root.path().to_owned()],
+        };
+        let mut store = UsageStore::open_memory().unwrap();
+        root.write_jsonl(
+            "projects/example/first.jsonl",
+            [
+                streamed_record("msg-1", "req-parent-1", 10, 1),
+                sidechain_record("msg-2", "req-side-2", 20, 2),
+                String::new(),
+            ]
+            .join("\n"),
+        );
+        collect_claude_records_into_store(&config, &mut store).unwrap();
+
+        root.write_jsonl(
+            "projects/example/second.jsonl",
+            [
+                sidechain_record("msg-1", "req-side-1", 10, 3),
+                streamed_record("msg-2", "req-parent-2", 20, 4),
+                String::new(),
+            ]
+            .join("\n"),
+        );
+        let result = collect_claude_records_into_store(&config, &mut store).unwrap();
+
+        assert_eq!(
+            result.store,
+            StoreMutation {
+                inserted: 1,
+                updated: 0,
+                removed: 1,
+            }
+        );
+        assert_eq!(
+            stored_totals(&store),
+            [
+                ("req-parent-1".to_owned(), 10),
+                ("req-parent-2".to_owned(), 20)
+            ]
+        );
+    }
+
+    #[test]
+    fn records_outlive_their_deleted_source() {
+        let root = TestRoot::new("cursor-deleted");
+        let config = ScanConfig {
+            roots: vec![root.path().to_owned()],
+        };
+        let mut store = UsageStore::open_memory().unwrap();
+        root.write_jsonl(
+            "projects/example/session.jsonl",
+            streamed_record("msg-1", "req-1", 10, 1),
+        );
+        collect_claude_records_into_store(&config, &mut store).unwrap();
+        fs::remove_file(root.path().join("projects/example/session.jsonl")).unwrap();
+
+        let result = collect_claude_records_into_store(&config, &mut store).unwrap();
+
+        assert_eq!(result.store, StoreMutation::default());
+        assert_eq!(stored_totals(&store), [("req-1".to_owned(), 10)]);
     }
 
     #[test]
@@ -391,6 +553,7 @@ mod tests {
             StoreMutation {
                 inserted: 1,
                 updated: 0,
+                removed: 0,
             }
         );
         assert_eq!(store.list_usage_records().unwrap(), result.records);
@@ -423,6 +586,7 @@ mod tests {
         assert_eq!(result.source_errors.len(), 1);
         assert!(result.source_errors[0].source.path.ends_with("bad.jsonl"));
         assert_eq!(result.source_errors[0].message, "failed source");
+        assert!(result.cursors.is_empty());
     }
 
     #[derive(Clone, Debug)]
@@ -483,12 +647,33 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         }
+
+        fn append_jsonl(&self, relative_path: &str, content: &str) {
+            let path = self.path.join(relative_path);
+            let mut existing = fs::read_to_string(&path).unwrap();
+            existing.push_str(content);
+            fs::write(path, existing).unwrap();
+        }
     }
 
     impl Drop for TestRoot {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    fn stored_totals(store: &UsageStore) -> Vec<(String, u64)> {
+        let mut totals = store
+            .list_usage_records()
+            .unwrap()
+            .into_iter()
+            .map(|record| {
+                let tokens = record.usage.known_total_tokens();
+                (record.context.request_id.unwrap(), tokens)
+            })
+            .collect::<Vec<_>>();
+        totals.sort();
+        totals
     }
 
     fn streamed_record(

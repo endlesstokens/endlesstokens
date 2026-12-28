@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,13 +11,16 @@ use std::{
 use eltk_core::{
     AdapterError, AdapterResult, AgentId, CostConfidence, CostInfo, CostSource, DedupIdentity,
     DedupScope, IdentityConfidence, MeteredUsage, ModelVariant, ProviderId, RecordQuality,
-    RecordWarning, ScanConfig, ScanSourceStats, ServerToolUsage, SourceKind, SourceProvenance,
-    StableUsageKey, Timestamp, TimestampConfidence, TokenUsage, UsageActor, UsageAdapter,
-    UsageContext, UsageRecord, UsageRecordParts, UsageRecordSink, UsageSource, UsdNanos,
+    RecordWarning, ScanConfig, ScanSourceStats, ServerToolUsage, SourceCursor, SourceKind,
+    SourceProvenance, SourceScan, StableUsageKey, Timestamp, TimestampConfidence, TokenUsage,
+    UsageActor, UsageAdapter, UsageContext, UsageRecord, UsageRecordParts, UsageRecordSink,
+    UsageSource, UsdNanos,
 };
 use serde_json::Value;
 
 pub const CLAUDE_CODE_PARSER_VERSION: &str = "claude-code-jsonl-v2";
+
+const CURSOR_CHECKSUM_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClaudeCodeAdapter {
@@ -237,6 +240,28 @@ impl ClaudeCodeAdapter {
     }
 }
 
+impl ClaudeCodeAdapter {
+    fn cursor_at(
+        &self,
+        file: &mut fs::File,
+        byte_offset: u64,
+        line_number: u64,
+    ) -> io::Result<SourceCursor> {
+        Ok(SourceCursor {
+            byte_offset,
+            line_number,
+            file_id: file_id(&file.metadata()?),
+            checksum: checksum_before(file, byte_offset)?,
+            parser_version: self.parser_version.clone(),
+        })
+    }
+
+    fn can_resume(&self, file: &mut fs::File, cursor: &SourceCursor) -> bool {
+        self.cursor_at(file, cursor.byte_offset, cursor.line_number)
+            .is_ok_and(|current| current == *cursor)
+    }
+}
+
 impl Default for ClaudeCodeAdapter {
     fn default() -> Self {
         Self::new()
@@ -262,11 +287,26 @@ impl UsageAdapter for ClaudeCodeAdapter {
         source: &UsageSource,
         sink: &mut dyn UsageRecordSink,
     ) -> AdapterResult<ScanSourceStats> {
-        let file = fs::File::open(&source.path)
+        self.resume_source(source, None, sink)
+            .map(|scan| scan.stats)
+    }
+
+    fn resume_source(
+        &self,
+        source: &UsageSource,
+        cursor: Option<&SourceCursor>,
+        sink: &mut dyn UsageRecordSink,
+    ) -> AdapterResult<SourceScan> {
+        let mut file = fs::File::open(&source.path)
             .map_err(|error| AdapterError::new(format!("failed to open Claude source: {error}")))?;
+        let cursor = cursor.filter(|cursor| self.can_resume(&mut file, cursor));
+        let mut byte_offset = cursor.map_or(0, |cursor| cursor.byte_offset);
+        let mut line_number = cursor.map_or(0, |cursor| cursor.line_number);
+        let mut complete = (byte_offset, line_number);
+        file.seek(SeekFrom::Start(byte_offset))
+            .map_err(|error| AdapterError::new(format!("failed to seek Claude source: {error}")))?;
         let mut reader = BufReader::new(file);
         let mut stats = ScanSourceStats::default();
-        let mut byte_offset = 0;
         let ingested_at = current_ingested_at();
 
         loop {
@@ -279,10 +319,11 @@ impl UsageAdapter for ClaudeCodeAdapter {
             }
 
             stats.records_seen += 1;
+            line_number += 1;
             match self.parse_jsonl_line_outcome(
                 &line,
                 source,
-                stats.records_seen,
+                line_number,
                 byte_offset,
                 bytes_read as u64,
                 ingested_at.clone(),
@@ -309,9 +350,19 @@ impl UsageAdapter for ClaudeCodeAdapter {
                 }
             }
             byte_offset += bytes_read as u64;
+            // Claude may still be writing the last line, so read it again next time.
+            if line.ends_with('\n') {
+                complete = (byte_offset, line_number);
+            }
         }
 
-        Ok(stats)
+        Ok(SourceScan {
+            stats,
+            cursor: self
+                .cursor_at(reader.get_mut(), complete.0, complete.1)
+                .ok(),
+            resumed: cursor.is_some(),
+        })
     }
 }
 
@@ -556,6 +607,25 @@ fn walk_jsonl_sources(root: &Path, sources: &mut Vec<UsageSource>) -> AdapterRes
 
 fn is_jsonl(path: &Path) -> bool {
     path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
+}
+
+fn checksum_before(file: &mut fs::File, byte_offset: u64) -> io::Result<String> {
+    let length = byte_offset.min(CURSOR_CHECKSUM_BYTES);
+    let mut content = vec![0; length as usize];
+    file.seek(SeekFrom::Start(byte_offset - length))?;
+    file.read_exact(&mut content)?;
+    Ok(stable_hash(&content))
+}
+
+#[cfg(unix)]
+fn file_id(metadata: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.ino().to_string())
+}
+
+#[cfg(not(unix))]
+fn file_id(_metadata: &fs::Metadata) -> Option<String> {
+    None
 }
 
 fn current_ingested_at() -> Timestamp {

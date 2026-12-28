@@ -15,6 +15,7 @@
     "records_seen": 6,
     "sources_discovered": 1,
     "sources_scanned": 1,
+    "sources_resumed": 0,
     "synthetic_records": 1,
     "warnings": 2
   },

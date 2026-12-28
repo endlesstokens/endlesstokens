@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-use std::path::PathBuf;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+};
 
 use eltk_adapters::ClaudeCodeAdapter;
 use eltk_core::{
     CostSource, DedupScope, IdentityConfidence, ModelVariant, RecordWarning, ScanConfig,
-    SourceKind, StableUsageKey, UsageAdapter, UsageSource,
+    SourceCursor, SourceKind, SourceScan, StableUsageKey, UsageAdapter, UsageRecord, UsageSource,
 };
 
 fn fixture_dir() -> PathBuf {
@@ -215,4 +219,128 @@ fn request_options_that_change_price_set_the_model_variant() {
         variant(r#","speed":"fast","inference_geo":"us""#),
         Some(ModelVariant::Unknown("inference_geo:us".to_owned()))
     );
+}
+
+struct Transcript(UsageSource);
+
+impl Transcript {
+    fn new(name: &str, content: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("eltk-cursor-{name}-{}.jsonl", std::process::id()));
+        fs::write(&path, content).unwrap();
+        Self(UsageSource::new(SourceKind::ClaudeCodeJsonl, path))
+    }
+
+    fn append(&self, content: &str) {
+        OpenOptions::new()
+            .append(true)
+            .open(&self.0.path)
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+    }
+
+    fn scan(&self, cursor: Option<&SourceCursor>) -> (SourceScan, Vec<UsageRecord>) {
+        let mut records = Vec::new();
+        let scan = ClaudeCodeAdapter::new()
+            .resume_source(&self.0, cursor, &mut records)
+            .unwrap();
+        (scan, records)
+    }
+
+    fn assert_read_in_full(&self, cursor: &SourceCursor, lines: u64) {
+        let (scan, _) = self.scan(Some(cursor));
+        assert!(!scan.resumed);
+        assert_eq!(scan.stats.records_seen, lines);
+    }
+}
+
+impl Drop for Transcript {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0.path);
+    }
+}
+
+fn message_only_line(input_tokens: u64) -> String {
+    format!(
+        r#"{{"type":"assistant","timestamp":"2026-06-13T00:00:00Z","message":{{"model":"claude-test","usage":{{"input_tokens":{input_tokens},"output_tokens":0}}}}}}"#
+    )
+}
+
+#[test]
+fn resumes_after_the_last_complete_line() {
+    let first = message_only_line(1);
+    let second = message_only_line(2);
+    let transcript = Transcript::new("append", &format!("{first}\n"));
+    let (initial, _) = transcript.scan(None);
+    let cursor = initial.cursor.unwrap();
+    assert!(!initial.resumed);
+    assert_eq!(cursor.byte_offset, first.len() as u64 + 1);
+    assert_eq!(cursor.line_number, 1);
+
+    transcript.append(&format!("{second}\n"));
+    let (resumed, new_records) = transcript.scan(Some(&cursor));
+    let (full, all_records) = transcript.scan(None);
+
+    assert!(resumed.resumed);
+    assert_eq!(resumed.stats.records_seen, 1);
+    assert_eq!(resumed.cursor, full.cursor);
+    assert_eq!(new_records.len(), 1);
+    assert_eq!(new_records[0].id, all_records[1].id);
+    assert_eq!(new_records[0].source.line_number, Some(2));
+    assert_eq!(new_records[0].source.byte_offset, Some(cursor.byte_offset));
+}
+
+#[test]
+fn reads_an_unfinished_last_line_again() {
+    let (first, second) = (message_only_line(1), message_only_line(2));
+    let (start, rest) = second.split_at(40);
+    let transcript = Transcript::new("unfinished", &format!("{first}\n{start}"));
+    let (partial, records) = transcript.scan(None);
+    assert_eq!(partial.stats.records_seen, 2);
+    assert_eq!(records.len(), 1);
+
+    transcript.append(rest);
+    let (unterminated, records) = transcript.scan(partial.cursor.as_ref());
+    assert_eq!(unterminated.cursor, partial.cursor);
+    assert_eq!(records.len(), 1);
+
+    transcript.append("\n");
+    let (finished, reread) = transcript.scan(unterminated.cursor.as_ref());
+    assert_eq!(reread[0].id, records[0].id);
+    assert_eq!(finished.cursor.unwrap().line_number, 2);
+}
+
+#[test]
+fn reads_changed_sources_in_full() {
+    let content = format!("{}\n{}\n", message_only_line(1), message_only_line(2));
+    let transcript = Transcript::new("changed", &content);
+    let cursor = transcript.scan(None).0.cursor.unwrap();
+
+    let other_parser = SourceCursor {
+        parser_version: "older".to_owned(),
+        ..cursor.clone()
+    };
+    transcript.assert_read_in_full(&other_parser, 2);
+
+    let rewritten = content.replace(":2,", ":3,");
+    assert_eq!(rewritten.len(), content.len());
+    fs::write(&transcript.0.path, rewritten).unwrap();
+    transcript.assert_read_in_full(&cursor, 2);
+
+    fs::write(&transcript.0.path, format!("{}\n", message_only_line(1))).unwrap();
+    transcript.assert_read_in_full(&cursor, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_a_replaced_file_in_full() {
+    let content = format!("{}\n", message_only_line(1));
+    let transcript = Transcript::new("replaced", &content);
+    let cursor = transcript.scan(None).0.cursor.unwrap();
+
+    let replacement = Transcript::new("replacement", &content);
+    fs::rename(&replacement.0.path, &transcript.0.path).unwrap();
+
+    transcript.assert_read_in_full(&cursor, 1);
 }
