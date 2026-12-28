@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::{
     CliError, Command, OutputFormat,
     config::{LoadedConfig, ensure_store_parent, load_config, resolve_store_path},
-    totals::{ScanTotals, scan_totals_json},
+    totals::{CostTotals, ScanTotals, scan_totals_json},
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -200,6 +200,7 @@ fn format_scan_report(
          api error total tokens: {}\n\
          observed total tokens: {}\n\
          observed bucket tokens: {}\n\
+         {}\n\
          {}",
         result.stats.sources_discovered,
         result.stats.sources_scanned,
@@ -226,6 +227,7 @@ fn format_scan_report(
         summary.api_error.total_tokens,
         summary.observed.total_tokens,
         summary.observed.bucket_tokens,
+        CostTotals::from_records(&result.records),
         format_store_report(store)
     );
 
@@ -283,6 +285,7 @@ fn format_scan_json_report(
             "api_error": scan_totals_json(summary.api_error),
             "observed": scan_totals_json(summary.observed),
         },
+        "cost": CostTotals::from_records(&result.records).json(),
         "store": scan_store_json(store),
         "source_errors": source_errors,
     });
@@ -562,6 +565,7 @@ mod tests {
         assert!(report.contains("api error total tokens: 9"));
         assert!(report.contains("observed total tokens: 39"));
         assert!(report.contains("observed bucket tokens: 36"));
+        assert!(report.contains("total cost: unknown\nrecords with unknown cost: 1"));
         assert!(report.contains("store: disabled"));
         assert!(report.contains("source errors:\n  bad.jsonl: permission denied"));
     }
@@ -673,6 +677,21 @@ mod tests {
         assert_eq!(value["store"]["path"], "/tmp/usage.db");
         assert_eq!(value["store"]["inserted_records"], 2);
         assert_eq!(value["store"]["updated_records"], 1);
+    }
+
+    #[test]
+    fn scan_text_reports_partial_cost() {
+        let output = run([
+            "scan".to_owned(),
+            "--root".to_owned(),
+            fixture_path("scan-json/claude")
+                .to_string_lossy()
+                .into_owned(),
+            "--no-store".to_owned(),
+        ])
+        .unwrap();
+
+        assert!(output.contains("total cost: $0.000066 (partial)\nrecords with unknown cost: 1\n"));
     }
 
     #[test]

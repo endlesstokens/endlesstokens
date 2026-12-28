@@ -43,6 +43,11 @@ auditing where all local token activity matters. Use `--json` for
 machine-readable scan output. See [docs/scan-json.md](docs/scan-json.md) for
 the JSON output contract.
 
+`scan` and `report` also show total cost, calculated offline from a price table
+built into `eltk`. Each record uses the Anthropic API list price in effect on
+its date. Records that cannot be priced count as unknown rather than $0, and the
+total is marked partial. See [Cost](docs/scan-json.md#cost) for the rules.
+
 Run the workspace checks:
 
 ```sh
