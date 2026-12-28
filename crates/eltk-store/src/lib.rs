@@ -5,7 +5,8 @@ use std::{
     error::Error,
     fmt,
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use eltk_core::{
@@ -16,13 +17,15 @@ use eltk_core::{
     UsageRecordParts, UsdNanos,
 };
 use rusqlite::{
-    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, types::Type,
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    types::Type,
 };
 
 pub const CRATE_NAME: &str = "eltk-store";
 
 const MIGRATIONS: [&str; 3] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -279,11 +282,27 @@ impl UsageStore {
 }
 
 fn configure_connection(connection: &Connection) -> StoreResult<()> {
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    let _journal_mode: String =
-        connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-    Ok(())
+    enable_wal(connection)
+}
+
+fn enable_wal(connection: &Connection) -> StoreResult<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        let result = connection.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
+        // SQLite skips the busy timeout when two connections switch a new
+        // database to WAL at the same time.
+        if result.as_ref().is_err_and(is_busy) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        return Ok(result?);
+    }
+}
+
+fn is_busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
 }
 
 fn schema_version(connection: &Connection) -> StoreResult<i64> {
@@ -1690,6 +1709,37 @@ mod tests {
 
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.usage_record_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn concurrent_opens_can_create_the_same_database() {
+        let directory =
+            std::env::temp_dir().join(format!("eltk-store-create-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let errors = (0..40)
+            .flat_map(|round| {
+                let path = directory.join(format!("{round}.db"));
+                let start = std::sync::Barrier::new(8);
+                std::thread::scope(|scope| {
+                    let opens = (0..8)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                UsageStore::open(&path).err()
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    opens
+                        .into_iter()
+                        .filter_map(|open| open.join().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(errors.is_empty(), "{} failed: {}", errors.len(), errors[0]);
     }
 
     #[test]
