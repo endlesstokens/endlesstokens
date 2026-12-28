@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: MIT
 
-use std::{collections::BTreeMap, error::Error, fmt, path::Path, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use eltk_core::{
     AgentId, CalendarDate, CostConfidence, CostInfo, CostSource, DedupIdentity, DedupScope,
     IdentityConfidence, MeteredUsage, ModelVariant, ProviderId, RecordQuality, RecordWarning,
-    ServerToolUsage, SourceKind, SourceProvenance, StableUsageKey, Timestamp, TimestampConfidence,
-    TokenUsage, UsageActor, UsageContext, UsageRecord, UsageRecordId, UsageRecordParts, UsdNanos,
+    ServerToolUsage, SourceCursor, SourceKind, SourceProvenance, StableUsageKey, Timestamp,
+    TimestampConfidence, TokenUsage, UsageActor, UsageContext, UsageRecord, UsageRecordId,
+    UsageRecordParts, UsdNanos,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, types::Type,
+};
 
 pub const CRATE_NAME: &str = "eltk-store";
 
-const SCHEMA_VERSION: i64 = 1;
+const MIGRATIONS: [&str; 2] = [SCHEMA_V1, SCHEMA_V2];
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -80,6 +90,7 @@ pub enum UpsertOutcome {
 pub struct StoreMutation {
     pub inserted: u64,
     pub updated: u64,
+    pub removed: u64,
 }
 
 impl StoreMutation {
@@ -97,16 +108,16 @@ pub struct UsageStore {
 
 impl UsageStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         configure_connection(&connection)?;
-        migrate(&connection)?;
+        migrate(&mut connection)?;
         Ok(Self { connection })
     }
 
     pub fn open_memory() -> StoreResult<Self> {
-        let connection = Connection::open_in_memory()?;
+        let mut connection = Connection::open_in_memory()?;
         configure_connection(&connection)?;
-        migrate(&connection)?;
+        migrate(&mut connection)?;
         Ok(Self { connection })
     }
 
@@ -146,6 +157,88 @@ impl UsageStore {
         transaction.commit()?;
 
         Ok(mutation)
+    }
+
+    /// Merges scanned records with the stored records they may duplicate, then
+    /// saves the result and the scan cursors together.
+    ///
+    /// `merge` receives the related stored records first, followed by `records`.
+    /// Stored records it leaves out are removed as duplicates. A record read again
+    /// by a different parser version replaces the stored one without merging.
+    pub fn merge_usage_records(
+        &mut self,
+        agent: &AgentId,
+        records: &[UsageRecord],
+        cursors: &BTreeMap<PathBuf, SourceCursor>,
+        merge: impl FnOnce(Vec<UsageRecord>) -> Vec<UsageRecord>,
+    ) -> StoreResult<StoreMutation> {
+        for record in records {
+            validate_record_id(record)?;
+        }
+
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = load_related_usage_records(&transaction, records)?;
+        let parser_versions = records
+            .iter()
+            .map(|record| (&record.id, &record.source.parser_version))
+            .collect::<BTreeMap<_, _>>();
+        let comparable = stored.values().filter(|stored| {
+            parser_versions
+                .get(&stored.id)
+                .is_none_or(|version| **version == stored.source.parser_version)
+        });
+        let merged = merge(comparable.chain(records).cloned().collect());
+        let kept = merged
+            .iter()
+            .map(|record| &record.id)
+            .collect::<BTreeSet<_>>();
+
+        let mut mutation = StoreMutation::default();
+        for id in stored.keys().filter(|id| !kept.contains(id)) {
+            transaction.execute("DELETE FROM usage_records WHERE id = ?1", [id.as_str()])?;
+            mutation.removed += 1;
+        }
+        for record in &merged {
+            if stored
+                .get(&record.id)
+                .is_some_and(|stored| differs_only_by_ingestion_time(stored, record))
+            {
+                continue;
+            }
+            mutation.record(upsert_usage_record_in_transaction(&transaction, record)?);
+        }
+        for (path, cursor) in cursors {
+            save_source_cursor(&transaction, agent, path, cursor)?;
+        }
+        transaction.commit()?;
+
+        Ok(mutation)
+    }
+
+    pub fn source_cursor(&self, agent: &AgentId, path: &Path) -> StoreResult<Option<SourceCursor>> {
+        let Some(path) = path.to_str() else {
+            return Ok(None);
+        };
+
+        self.connection
+            .query_row(
+                "SELECT byte_offset, line_number, file_id, checksum, parser_version
+                 FROM source_cursors WHERE agent = ?1 AND source_path = ?2",
+                [agent.as_str(), path],
+                |row| {
+                    Ok(SourceCursor {
+                        byte_offset: i64_to_u64_sql("cursor.byte_offset", row.get(0)?)?,
+                        line_number: i64_to_u64_sql("cursor.line_number", row.get(1)?)?,
+                        file_id: row.get(2)?,
+                        checksum: row.get(3)?,
+                        parser_version: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
     }
 
     pub fn get_usage_record(&self, id: &UsageRecordId) -> StoreResult<Option<UsageRecord>> {
@@ -190,15 +283,92 @@ fn schema_version(connection: &Connection) -> StoreResult<i64> {
     Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
-fn migrate(connection: &Connection) -> StoreResult<()> {
-    match schema_version(connection)? {
-        0 => {
-            connection.execute_batch(&format!("BEGIN;\n{SCHEMA_V1}\nCOMMIT;"))?;
-            Ok(())
-        }
-        SCHEMA_VERSION => Ok(()),
-        version => Err(StoreError::UnsupportedSchemaVersion(version)),
+fn migrate(connection: &mut Connection) -> StoreResult<()> {
+    if schema_version(connection)? == SCHEMA_VERSION {
+        return Ok(());
     }
+
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Another process may have migrated the database while this one waited.
+    let version = schema_version(&transaction)?;
+    let pending = usize::try_from(version)
+        .ok()
+        .and_then(|version| MIGRATIONS.get(version..))
+        .ok_or(StoreError::UnsupportedSchemaVersion(version))?;
+    for migration in pending {
+        transaction.execute_batch(migration)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn load_related_usage_records(
+    connection: &Connection,
+    records: &[UsageRecord],
+) -> StoreResult<BTreeMap<UsageRecordId, UsageRecord>> {
+    let sql = format!(
+        "{SELECT_USAGE_RECORD_COLUMNS}
+WHERE id = ?1 OR (dedup_agent = ?2 AND context_message_id = ?3)"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut related = BTreeMap::new();
+
+    for record in records {
+        let matches = statement
+            .query_map(
+                params![
+                    record.id.as_str(),
+                    record.dedup.agent.as_str(),
+                    record.context.message_id
+                ],
+                StoredUsageRecord::from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for stored in matches {
+            if !related.contains_key(&stored.id) {
+                related.insert(stored.id.clone(), stored.into_usage_record(connection)?);
+            }
+        }
+    }
+
+    Ok(related)
+}
+
+fn differs_only_by_ingestion_time(stored: &UsageRecord, record: &UsageRecord) -> bool {
+    let mut record = record.clone();
+    record
+        .source
+        .ingested_at
+        .clone_from(&stored.source.ingested_at);
+    record == *stored
+}
+
+fn save_source_cursor(
+    transaction: &Transaction<'_>,
+    agent: &AgentId,
+    path: &Path,
+    cursor: &SourceCursor,
+) -> StoreResult<()> {
+    // A lossy path could match another file and skip its records.
+    let Some(path) = path.to_str() else {
+        return Ok(());
+    };
+
+    transaction.execute(
+        "INSERT OR REPLACE INTO source_cursors
+         (agent, source_path, byte_offset, line_number, file_id, checksum, parser_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            agent.as_str(),
+            path,
+            u64_to_i64("cursor.byte_offset", cursor.byte_offset)?,
+            u64_to_i64("cursor.line_number", cursor.line_number)?,
+            cursor.file_id,
+            cursor.checksum,
+            cursor.parser_version,
+        ],
+    )?;
+    Ok(())
 }
 
 fn upsert_usage_record_in_transaction(
@@ -1237,6 +1407,23 @@ CREATE INDEX usage_records_context_cwd_idx ON usage_records(context_cwd);
 PRAGMA user_version = 1;
 "#;
 
+const SCHEMA_V2: &str = r#"
+CREATE TABLE source_cursors (
+    agent TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+    line_number INTEGER NOT NULL CHECK (line_number >= 0),
+    file_id TEXT,
+    checksum TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    PRIMARY KEY (agent, source_path)
+);
+
+CREATE INDEX usage_records_context_message_id_idx ON usage_records(context_message_id);
+
+PRAGMA user_version = 2;
+"#;
+
 const UPSERT_USAGE_RECORD_SQL: &str = r#"
 INSERT INTO usage_records (
     id,
@@ -1523,6 +1710,7 @@ mod tests {
             StoreMutation {
                 inserted: 1,
                 updated: 1,
+                removed: 0,
             }
         );
         assert_eq!(store.usage_record_count().unwrap(), 2);
@@ -1614,6 +1802,143 @@ mod tests {
         store.upsert_usage_records(&records).unwrap();
 
         assert_eq!(store.list_usage_records().unwrap(), records);
+    }
+
+    #[test]
+    fn upgrades_version_one_database_without_losing_records() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure_connection(&connection).unwrap();
+        connection.execute_batch(SCHEMA_V1).unwrap();
+        let record = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
+        let transaction = connection.transaction().unwrap();
+        upsert_usage_record_in_transaction(&transaction, &record).unwrap();
+        transaction.commit().unwrap();
+
+        migrate(&mut connection).unwrap();
+        migrate(&mut connection).unwrap();
+
+        let store = UsageStore { connection };
+        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.list_usage_records().unwrap(), vec![record]);
+        assert_eq!(
+            store
+                .source_cursor(&AgentId::claude_code(), Path::new("a.jsonl"))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_schema_versions() {
+        for version in [-1, SCHEMA_VERSION + 1] {
+            let mut connection = Connection::open_in_memory().unwrap();
+            connection
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+
+            let error = migrate(&mut connection).unwrap_err();
+
+            assert!(
+                matches!(error, StoreError::UnsupportedSchemaVersion(found) if found == version)
+            );
+        }
+    }
+
+    #[test]
+    fn merge_saves_cursors_and_removes_dropped_records() {
+        let agent = AgentId::claude_code();
+        let mut store = UsageStore::open_memory().unwrap();
+        let unrelated = full_usage_record("msg_2", "req_3", "2026-06-12T12:00:00Z");
+        let dropped = full_usage_record("msg_1", "req_1", "2026-06-12T12:01:00Z");
+        let kept = full_usage_record("msg_1", "req_2", "2026-06-12T12:02:00Z");
+        store
+            .upsert_usage_records(&[unrelated.clone(), dropped.clone()])
+            .unwrap();
+        let path = PathBuf::from("projects/example/session.jsonl");
+        let cursor = SourceCursor {
+            byte_offset: 120,
+            line_number: 3,
+            file_id: Some("42".to_owned()),
+            checksum: "checksum".to_owned(),
+            parser_version: "parser-v1".to_owned(),
+        };
+
+        let mutation = store
+            .merge_usage_records(
+                &agent,
+                std::slice::from_ref(&kept),
+                &BTreeMap::from([(path.clone(), cursor.clone())]),
+                |records| {
+                    assert_eq!(records, vec![dropped.clone(), kept.clone()]);
+                    vec![kept.clone()]
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            mutation,
+            StoreMutation {
+                inserted: 1,
+                updated: 0,
+                removed: 1,
+            }
+        );
+        assert_eq!(store.list_usage_records().unwrap(), vec![unrelated, kept]);
+        assert_eq!(store.source_cursor(&agent, &path).unwrap(), Some(cursor));
+    }
+
+    #[test]
+    fn failed_merge_leaves_records_and_cursors_unchanged() {
+        let agent = AgentId::claude_code();
+        let mut store = UsageStore::open_memory().unwrap();
+        let stored = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
+        store.upsert_usage_record(&stored).unwrap();
+        let new = full_usage_record("msg_2", "req_2", "2026-06-12T12:01:00Z");
+        let path = PathBuf::from("a.jsonl");
+        let cursor = SourceCursor {
+            byte_offset: u64::MAX,
+            line_number: 1,
+            file_id: None,
+            checksum: "checksum".to_owned(),
+            parser_version: "parser-v1".to_owned(),
+        };
+
+        store
+            .merge_usage_records(
+                &agent,
+                &[new],
+                &BTreeMap::from([(path.clone(), cursor)]),
+                |records| records,
+            )
+            .unwrap_err();
+
+        assert_eq!(store.list_usage_records().unwrap(), vec![stored]);
+        assert_eq!(store.source_cursor(&agent, &path).unwrap(), None);
+    }
+
+    #[test]
+    fn merge_replaces_records_from_another_parser_version() {
+        let mut store = UsageStore::open_memory().unwrap();
+        let stored = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
+        store.upsert_usage_record(&stored).unwrap();
+        let mut reread = stored;
+        reread.source.parser_version = "claude-jsonl-v2".to_owned();
+        reread.usage.tokens.input_tokens = 1;
+
+        let mutation = store
+            .merge_usage_records(
+                &AgentId::claude_code(),
+                std::slice::from_ref(&reread),
+                &BTreeMap::new(),
+                |records| {
+                    assert_eq!(records.len(), 1);
+                    records
+                },
+            )
+            .unwrap();
+
+        assert_eq!(mutation.updated, 1);
+        assert_eq!(store.list_usage_records().unwrap(), vec![reread]);
     }
 
     fn full_usage_record(message_id: &str, request_id: &str, observed_at: &str) -> UsageRecord {

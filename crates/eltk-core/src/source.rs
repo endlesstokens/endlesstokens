@@ -40,6 +40,19 @@ impl SourceProvenance {
     }
 }
 
+/// How far a scan got through an append-only source.
+///
+/// The offset only counts complete lines. The other fields identify the content
+/// before it, so a replaced or truncated source is read again from the start.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct SourceCursor {
+    pub byte_offset: u64,
+    pub line_number: u64,
+    pub file_id: Option<String>,
+    pub checksum: String,
+    pub parser_version: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SourceKind {
     ClaudeCodeJsonl,

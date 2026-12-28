@@ -5,7 +5,7 @@ use std::{error::Error, fmt, path::PathBuf};
 use crate::{
     identity::AgentId,
     record::UsageRecord,
-    source::{SourceKind, SourceProvenance},
+    source::{SourceCursor, SourceKind, SourceProvenance},
     usage::MeteredUsage,
 };
 
@@ -64,6 +64,13 @@ pub struct ScanSourceStats {
     pub records_emitted: u64,
     pub warnings: u64,
     pub excluded_usage: ScanExcludedUsageStats,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct SourceScan {
+    pub stats: ScanSourceStats,
+    pub cursor: Option<SourceCursor>,
+    pub resumed: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -130,6 +137,20 @@ pub trait UsageAdapter {
         source: &UsageSource,
         sink: &mut dyn UsageRecordSink,
     ) -> AdapterResult<ScanSourceStats>;
+
+    /// Scans only what was added after `cursor`. Adapters that cannot resume
+    /// read the whole source and return no cursor.
+    fn resume_source(
+        &self,
+        source: &UsageSource,
+        _cursor: Option<&SourceCursor>,
+        sink: &mut dyn UsageRecordSink,
+    ) -> AdapterResult<SourceScan> {
+        Ok(SourceScan {
+            stats: self.scan_source(source, sink)?,
+            ..SourceScan::default()
+        })
+    }
 
     fn source_provenance(&self, _source: &UsageSource) -> Option<SourceProvenance> {
         None

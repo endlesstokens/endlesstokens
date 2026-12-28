@@ -12,6 +12,11 @@ Add `--include-excluded` when displayed totals should include synthetic and
 API-error rows. By default, scan records are also persisted to the configured
 SQLite store. Use `--no-store` for read-only JSON generation.
 
+A stored scan remembers how far it read in each source. The next scan into the
+same store reads only what was added, so `stats` and `totals` cover only that
+new data. Use `eltk report` for stored totals, or `--no-store` to read every
+source in full.
+
 ## Top-Level Shape
 
 The current format version is `eltk_scan_v1`.
@@ -48,6 +53,7 @@ The current format version is `eltk_scan_v1`.
 | --- | --- |
 | `sources_discovered` | JSONL sources found under the configured roots. |
 | `sources_scanned` | Sources attempted during the scan. |
+| `sources_resumed` | Sources read from where the last stored scan stopped. |
 | `records_seen` | JSONL lines read from scanned sources. |
 | `records_emitted` | Usage records accepted before merge/deduplication. |
 | `records_after_merge` | Usage records remaining after merge/deduplication. |
@@ -110,9 +116,13 @@ When storage is enabled, `store` includes the SQLite path and mutation counts:
   "enabled": true,
   "path": "/path/to/endlesstokens.db",
   "inserted_records": 1,
-  "updated_records": 0
+  "updated_records": 0,
+  "removed_records": 0
 }
 ```
+
+`removed_records` counts stored records that this scan found to be duplicates,
+such as a sidechain copy whose parent message was read later.
 
 When storage is disabled, it is:
 
