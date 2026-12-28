@@ -21,7 +21,7 @@ use rusqlite::{
 
 pub const CRATE_NAME: &str = "eltk-store";
 
-const MIGRATIONS: [&str; 2] = [SCHEMA_V1, SCHEMA_V2];
+const MIGRATIONS: [&str; 3] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -123,6 +123,13 @@ impl UsageStore {
 
     pub fn schema_version(&self) -> StoreResult<i64> {
         schema_version(&self.connection)
+    }
+
+    /// The random ID given to this database when it was created.
+    pub fn machine_id(&self) -> StoreResult<String> {
+        Ok(self
+            .connection
+            .query_row("SELECT machine_id FROM machine", [], |row| row.get(0))?)
     }
 
     pub fn usage_record_count(&self) -> StoreResult<u64> {
@@ -1424,6 +1431,30 @@ CREATE INDEX usage_records_context_message_id_idx ON usage_records(context_messa
 PRAGMA user_version = 2;
 "#;
 
+// The machine ID is a random (version 4) UUID. SQLite seeds randomblob() and
+// random() from the operating system. usage_records.machine_id says which
+// machine recorded a row and is never part of the record's identity.
+const SCHEMA_V3: &str = r#"
+CREATE TABLE machine (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    machine_id TEXT NOT NULL
+);
+
+INSERT INTO machine (singleton, machine_id) VALUES (1, lower(
+    hex(randomblob(4)) || '-' ||
+    hex(randomblob(2)) || '-4' ||
+    substr(hex(randomblob(2)), 2) || '-' ||
+    substr('89ab', (random() & 3) + 1, 1) ||
+    substr(hex(randomblob(2)), 2) || '-' ||
+    hex(randomblob(6))
+));
+
+ALTER TABLE usage_records ADD COLUMN machine_id TEXT;
+UPDATE usage_records SET machine_id = (SELECT machine_id FROM machine);
+
+PRAGMA user_version = 3;
+"#;
+
 const UPSERT_USAGE_RECORD_SQL: &str = r#"
 INSERT INTO usage_records (
     id,
@@ -1493,7 +1524,8 @@ INSERT INTO usage_records (
     cost_pricing_effective_date,
     identity_confidence,
     timestamp_confidence,
-    cost_confidence
+    cost_confidence,
+    machine_id
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
@@ -1501,7 +1533,8 @@ INSERT INTO usage_records (
     ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40,
     ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50,
     ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60,
-    ?61, ?62, ?63, ?64, ?65, ?66, ?67, ?68
+    ?61, ?62, ?63, ?64, ?65, ?66, ?67, ?68,
+    (SELECT machine_id FROM machine)
 )
 ON CONFLICT(id) DO UPDATE SET
     dedup_scope = excluded.dedup_scope,
@@ -1806,26 +1839,88 @@ mod tests {
 
     #[test]
     fn upgrades_version_one_database_without_losing_records() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        configure_connection(&connection).unwrap();
-        connection.execute_batch(SCHEMA_V1).unwrap();
         let record = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
-        let transaction = connection.transaction().unwrap();
-        upsert_usage_record_in_transaction(&transaction, &record).unwrap();
-        transaction.commit().unwrap();
+        let mut store = UsageStore::open_memory().unwrap();
+        store.upsert_usage_record(&record).unwrap();
+        let mut connection = store.connection;
+        connection
+            .execute_batch(
+                "DROP TABLE machine;
+                 ALTER TABLE usage_records DROP COLUMN machine_id;
+                 DROP TABLE source_cursors;
+                 DROP INDEX usage_records_context_message_id_idx;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
 
         migrate(&mut connection).unwrap();
         migrate(&mut connection).unwrap();
 
         let store = UsageStore { connection };
-        assert_eq!(store.schema_version().unwrap(), 2);
-        assert_eq!(store.list_usage_records().unwrap(), vec![record]);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(store.list_usage_records().unwrap(), vec![record.clone()]);
+        assert_eq!(
+            recorded_by(&store, &record),
+            Some(store.machine_id().unwrap())
+        );
         assert_eq!(
             store
                 .source_cursor(&AgentId::claude_code(), Path::new("a.jsonl"))
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn each_database_gets_its_own_random_machine_id() {
+        let ids = (0..64)
+            .map(|_| UsageStore::open_memory().unwrap().machine_id().unwrap())
+            .collect::<BTreeSet<_>>();
+
+        assert_eq!(ids.len(), 64);
+        for id in ids {
+            assert_eq!(id.len(), 36, "{id}");
+            for (index, character) in id.char_indices() {
+                let valid = match index {
+                    8 | 13 | 18 | 23 => character == '-',
+                    14 => character == '4',
+                    19 => matches!(character, '8' | '9' | 'a' | 'b'),
+                    _ => matches!(character, '0'..='9' | 'a'..='f'),
+                };
+                assert!(valid, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn updates_keep_the_machine_that_recorded_a_row() {
+        let mut store = UsageStore::open_memory().unwrap();
+        let mut record = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
+        store.upsert_usage_record(&record).unwrap();
+        assert_eq!(
+            recorded_by(&store, &record),
+            Some(store.machine_id().unwrap())
+        );
+        store
+            .connection
+            .execute("UPDATE usage_records SET machine_id = 'other'", [])
+            .unwrap();
+
+        record.usage.tokens.output_tokens += 1;
+        store.upsert_usage_record(&record).unwrap();
+
+        assert_eq!(recorded_by(&store, &record), Some("other".to_owned()));
+    }
+
+    fn recorded_by(store: &UsageStore, record: &UsageRecord) -> Option<String> {
+        store
+            .connection
+            .query_row(
+                "SELECT machine_id FROM usage_records WHERE id = ?1",
+                [record.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
 
     #[test]
