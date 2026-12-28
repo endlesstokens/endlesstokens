@@ -17,8 +17,8 @@ pub mod time;
 pub mod usage;
 
 pub use adapter::{
-    AdapterError, AdapterResult, ScanConfig, ScanExcludedUsageStats, ScanSourceStats, UsageAdapter,
-    UsageRecordSink, UsageSource,
+    AdapterError, AdapterResult, ScanConfig, ScanExcludedUsageStats, ScanSourceStats, SourceScan,
+    UsageAdapter, UsageRecordSink, UsageSource,
 };
 pub use context::{ModelVariant, UsageActor, UsageContext};
 pub use cost::{CostInfo, CostSource, UsdNanos};
@@ -27,7 +27,7 @@ pub use quality::{
     CostConfidence, IdentityConfidence, RecordQuality, RecordWarning, TimestampConfidence,
 };
 pub use record::{UsageRecord, UsageRecordParts};
-pub use source::{SourceKind, SourceProvenance};
+pub use source::{SourceCursor, SourceKind, SourceProvenance};
 pub use time::{CalendarDate, Timestamp};
 pub use usage::{MeteredUsage, ServerToolUsage, TokenUsage};
 
