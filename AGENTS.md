@@ -55,6 +55,16 @@ Don't mutate state outside the working tree without being told to.
 - Drafting an artifact is not an instruction to apply it. Writing a commit message is not an instruction to commit. Writing a script is not an instruction to run it.
 - Default action after producing an artifact is to present it. The user applies it.
 
+## Workspaces
+- One worktree, one branch, one pull request, one stated scope. Branch from `origin/main`.
+- Keep the main checkout clean and on `main`. Plan there; edit in a worktree.
+- Put unrelated findings in a new worktree, not in the current branch.
+- Only one open pull request at a time may change the database schema, because the schema has a single version number.
+- Exception to section 5: commit locally on the feature branch you were given, so finished work is never left uncommitted. Pushing, opening pull requests, and merging still need explicit instruction.
+- Run development builds with `cargo run`. Running `target/release/eltk` directly writes to the user's real usage history.
+
+Setup: `docs/development.md`.
+
 ## Project Commands
 - Build: `cargo build --release --locked`
 - Test: `cargo test --all-targets`

@@ -65,6 +65,28 @@ without Cargo behaves like an installed copy and writes to your real database.
 The `audit` and `security-scan` tasks use ignored caches under `target/`.
 Refreshing those databases requires network access.
 
+## Worktrees
+
+Give each worktree one branch, one pull request, and one stated scope. Keep the
+main checkout on `main`, and run `mise trust` there once so new worktrees can
+reuse the approval.
+
+[Paseo](https://github.com/getpaseo/paseo) is optional. It reads `paseo.json`,
+sets up new worktrees, and offers `check`, `test`, and `ci` scripts. Without it:
+
+```sh
+git fetch origin
+git worktree add -b feat/store-example ../eltk-store-example origin/main
+cd ../eltk-store-example
+scripts/setup-worktree.sh
+```
+
+The setup script reuses the `mise trust` approval only when `mise.toml` matches
+the main checkout. The Paseo `ci` script runs in one worktree at a time.
+
+Paseo runs the setup command from the branch it checks out. Review a pull
+request from a fork before opening it in a worktree.
+
 ## Continuous Integration
 
 GitHub Actions runs `mise run ci` on pull requests and pushes to `main`.
