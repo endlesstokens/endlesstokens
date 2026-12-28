@@ -2,11 +2,12 @@
 #
 # EndlessTokens example configuration.
 #
-# The configuration schema is provisional until config loading lands. Do not put
-# API keys, tokens, or other secrets in this file.
+# Do not put API keys, tokens, or other secrets in this file.
 
 [store]
-# Relative paths are resolved from the eventual config directory.
+# Storage is enabled by default. Set enabled = false to make scans read-only.
+enabled = true
+# Relative paths are resolved from this config file's directory.
 path = "endlesstokens.db"
 
 [scan]

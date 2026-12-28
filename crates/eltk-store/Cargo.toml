@@ -13,3 +13,4 @@ description = "EndlessTokens local storage layer."
 
 [dependencies]
 eltk-core = { path = "../eltk-core" }
+rusqlite.workspace = true
