@@ -41,6 +41,19 @@ scan, and their totals cover only those lines. A transcript that was replaced,
 truncated, or changed near the last read position is read again in full. Use
 `report` for stored totals.
 
+Each database gets a random machine ID when it is created, or when an older
+database is upgraded. `machine` prints it:
+
+```sh
+cargo run -p eltk -- machine
+```
+
+Stored records keep the ID of the machine that recorded them, so usage from
+several computers can be told apart later. The ID contains nothing about the
+computer and does not affect how duplicates are found. It lives in the database:
+deleting the database creates a new ID on the next scan, and copying the database
+to another computer copies the ID too.
+
 By default, `scan` excludes synthetic and API-error rows from displayed totals
 and reports their token buckets separately. Use `--include-excluded` when you
 want displayed totals to include those observed rows, such as subscription
