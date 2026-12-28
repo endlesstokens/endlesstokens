@@ -430,6 +430,11 @@ fn scan_help_text() -> String {
 }
 
 fn load_config(explicit_path: Option<&Path>) -> Result<LoadedConfig, CliError> {
+    // The user's own config can point at their real usage history.
+    if explicit_path.is_none() && cfg!(debug_assertions) {
+        return Ok(LoadedConfig::default());
+    }
+
     let Some(path) = explicit_path
         .map(Path::to_path_buf)
         .or_else(env_config_path)
@@ -542,6 +547,12 @@ fn default_config_path() -> Option<PathBuf> {
 }
 
 fn default_store_path() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        return Some(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/dev/endlesstokens.db"),
+        );
+    }
+
     data_home().map(|path| path.join("endlesstokens").join("endlesstokens.db"))
 }
 

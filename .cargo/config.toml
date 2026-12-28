@@ -1,0 +1,3 @@
+# Keep `cargo run`, including `--release`, out of the user's real usage history.
+[env]
+ELTK_CONFIG = { value = "dev/config.toml", relative = true, force = true }

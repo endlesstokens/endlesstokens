@@ -27,6 +27,8 @@ cargo run -p eltk -- report
 By default, `scan` persists merged usage records to a local SQLite database at
 `$XDG_DATA_HOME/endlesstokens/endlesstokens.db`, or
 `~/.local/share/endlesstokens/endlesstokens.db` when `XDG_DATA_HOME` is not set.
+The `cargo run` commands above use a separate
+[development database](docs/development.md#development-database) instead.
 Use `--store <PATH>` to choose a database for a scan, `--no-store` for a
 read-only scan, or `--config <PATH>` to read `[store]` settings from TOML.
 Use `report --store <PATH>` or `report --config <PATH>` to read totals from a
