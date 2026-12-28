@@ -32,6 +32,19 @@ mise run test
 mise run ci
 ```
 
+## Development Database
+
+Development runs never touch your real usage history. Each checkout keeps its
+own database at `target/dev/endlesstokens.db`, so worktrees do not share data and
+`cargo clean` removes it.
+
+- Debug builds ignore `ELTK_CONFIG` and your personal config file.
+- `cargo run --release` uses `dev/config.toml`, which `.cargo/config.toml`
+  selects.
+
+An explicit `--store` or `--config` still wins. `target/release/eltk` started
+without Cargo behaves like an installed copy and writes to your real database.
+
 ## Task Reference
 
 | Task | Purpose |

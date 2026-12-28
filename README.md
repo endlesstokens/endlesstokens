@@ -18,6 +18,24 @@ Scan Claude Code usage:
 cargo run -p eltk -- scan --root /path/to/claude
 ```
 
+Report totals from the configured SQLite store:
+
+```sh
+cargo run -p eltk -- report
+```
+
+By default, `scan` persists merged usage records to a local SQLite database at
+`$XDG_DATA_HOME/endlesstokens/endlesstokens.db`, or
+`~/.local/share/endlesstokens/endlesstokens.db` when `XDG_DATA_HOME` is not set.
+The `cargo run` commands above use a separate
+[development database](docs/development.md#development-database) instead.
+Use `--store <PATH>` to choose a database for a scan, `--no-store` for a
+read-only scan, or `--config <PATH>` to read `[store]` settings from TOML.
+Use `report --store <PATH>` or `report --config <PATH>` to read totals from a
+specific store. `report --from <DATE> --to <DATE> --model <MODEL>` narrows the
+stored rows before totals are calculated. `report` does not create a missing
+database.
+
 By default, `scan` excludes synthetic and API-error rows from displayed totals
 and reports their token buckets separately. Use `--include-excluded` when you
 want displayed totals to include those observed rows, such as subscription
@@ -38,8 +56,7 @@ Run the full local CI task:
 mise run ci
 ```
 
-An example future configuration lives in
-[config.example.toml](config.example.toml).
+An example configuration lives in [config.example.toml](config.example.toml).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance and
 [SECURITY.md](SECURITY.md) for vulnerability reporting.
