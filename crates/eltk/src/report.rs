@@ -2,14 +2,14 @@
 
 use std::path::PathBuf;
 
-use eltk_core::UsageRecord;
+use eltk_core::{UsageRecord, price_record};
 use eltk_store::UsageStore;
 use serde_json::json;
 
 use crate::{
     CliError, Command, OutputFormat,
     config::{LoadedConfig, load_config, resolve_store_path},
-    totals::{ScanTotals, scan_totals_json},
+    totals::{CostTotals, ScanTotals, scan_totals_json},
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -28,6 +28,7 @@ struct StoredUsageReport {
     first_observed_at: Option<String>,
     last_observed_at: Option<String>,
     totals: ScanTotals,
+    cost: CostTotals,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -166,7 +167,8 @@ pub(crate) fn run_report(options: ReportOptions) -> Result<String, CliError> {
     let records = store
         .list_usage_records()
         .map_err(|error| CliError::runtime(format!("failed to read store: {error}")))?;
-    let records = filter_report_records(records, &options.filters);
+    let mut records = filter_report_records(records, &options.filters);
+    records.iter_mut().for_each(price_record);
     let report = StoredUsageReport::from_filtered_records(path, &records, options.filters);
 
     Ok(match options.output_format {
@@ -219,6 +221,7 @@ impl StoredUsageReport {
                 .last()
                 .map(|record| record.observed_at.as_str().to_owned()),
             totals: ScanTotals::from_records(records),
+            cost: CostTotals::from_records(records),
         }
     }
 }
@@ -239,7 +242,8 @@ fn format_report(report: &StoredUsageReport) -> String {
          cache creation input tokens: {}\n\
          reasoning output tokens: {}\n\
          extra reported tokens: {}\n\
-         server tool requests: {}",
+         server tool requests: {}\n\
+         {}",
         report.path.display(),
         format_report_filters(&report.filters),
         report.record_count,
@@ -254,6 +258,7 @@ fn format_report(report: &StoredUsageReport) -> String {
         report.totals.reasoning_output_tokens,
         report.totals.extra_total_tokens,
         report.totals.server_tool_requests,
+        report.cost,
     )
 }
 
@@ -295,6 +300,7 @@ fn format_report_json(report: &StoredUsageReport) -> String {
         "first_observed_at": report.first_observed_at,
         "last_observed_at": report.last_observed_at,
         "totals": scan_totals_json(report.totals),
+        "cost": report.cost.json(),
     });
 
     serde_json::to_string_pretty(&value).expect("report json is serializable")
@@ -406,6 +412,7 @@ fn is_leap_year(year: u32) -> bool {
 mod tests {
     use super::*;
     use crate::{parse_command, run, test_support::*};
+    use eltk_core::{CostInfo, MeteredUsage, TokenUsage, UsdNanos};
     use std::fs;
 
     #[test]
@@ -585,6 +592,46 @@ mod tests {
 
         assert_eq!(value["records"], 1);
         assert_eq!(value["totals"]["total_tokens"], 25);
+    }
+
+    #[test]
+    fn report_reprices_stored_records_and_keeps_reported_cost() {
+        let temp = TestDir::new("report-cost");
+        let db_path = temp.path().join("usage.db");
+        let at = "2026-06-13T00:00:00Z";
+        let mut stale = test_record_with_message_at("msg-stale", "req-stale", at);
+        stale.usage = MeteredUsage {
+            tokens: TokenUsage {
+                output_tokens: 1_000,
+                ..TokenUsage::default()
+            },
+            ..MeteredUsage::default()
+        };
+        stale.cost = CostInfo::calculated(UsdNanos::new(1), "old", "old", None);
+        let mut reported = test_record_with_message_at("msg-reported", "req-reported", at);
+        reported.cost = CostInfo::reported(UsdNanos::new(2_000_000));
+        let unknown =
+            test_record_with_model_at("msg-unknown", "req-unknown", "claude-unreleased", at);
+        let mut store = UsageStore::open(&db_path).unwrap();
+        store
+            .upsert_usage_records(&[stale, reported, unknown])
+            .unwrap();
+        drop(store);
+
+        let args = [
+            "report".to_owned(),
+            "--store".to_owned(),
+            db_path.to_string_lossy().into_owned(),
+        ];
+        let text = run(args.clone()).unwrap();
+        let json = run(args.into_iter().chain(["--json".to_owned()])).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert!(text.contains("total cost: $0.017000 (partial)\nrecords with unknown cost: 1"));
+        assert_eq!(
+            json["cost"],
+            json!({"known_nanos_usd": 17_000_000, "unknown_records": 1})
+        );
     }
 
     #[test]

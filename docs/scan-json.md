@@ -13,9 +13,9 @@ API-error rows. By default, scan records are also persisted to the configured
 SQLite store. Use `--no-store` for read-only JSON generation.
 
 A stored scan remembers how far it read in each source. The next scan into the
-same store reads only what was added, so `stats` and `totals` cover only that
-new data. Use `eltk report` for stored totals, or `--no-store` to read every
-source in full.
+same store reads only what was added, so `stats`, `totals`, and `cost` cover
+only that new data. Use `eltk report` for stored totals, or `--no-store` to read
+every source in full.
 
 ## Top-Level Shape
 
@@ -29,6 +29,7 @@ The current format version is `eltk_scan_v1`.
   "total_scope": "included records",
   "stats": {},
   "totals": {},
+  "cost": {},
   "store": {},
   "source_errors": []
 }
@@ -42,6 +43,7 @@ The current format version is `eltk_scan_v1`.
 | `total_scope` | Human-readable description of what `totals.displayed` contains. |
 | `stats` | Source and record counters for the scan. |
 | `totals` | Token and server-tool totals by scope. |
+| `cost` | Known cost of the included records, and how many have no known cost. |
 | `store` | SQLite persistence status for this scan. |
 | `source_errors` | Source-level scan errors that did not stop the whole scan. |
 
@@ -106,6 +108,52 @@ count those rows for their own reporting.
 Use `observed` when every local token bucket should be counted. Use `included`
 when only accepted assistant usage records should be counted. Use `displayed`
 when following the CLI mode selected by the user.
+
+## Cost
+
+`cost` covers the `included` records only. Synthetic and API-error rows are
+never priced, even with `--include-excluded`. `eltk report --json` has the same
+object for the stored records it selected.
+
+```json
+{
+  "known_nanos_usd": 66000,
+  "unknown_records": 1
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `known_nanos_usd` | Sum of the known record costs in billionths of a US dollar. `null` when there are records but none has a known cost, or when the sum overflows. |
+| `unknown_records` | Records left out of `known_nanos_usd` because their cost is unknown. When this is not `0`, the sum is partial. |
+
+A cost reported by the source is used as is. Otherwise the cost is calculated
+from a price table built into `eltk`, using the price in effect on the record's
+UTC date. `eltk` never downloads prices. Amounts are Anthropic API list prices,
+not what a subscription or a discounted contract is billed.
+
+A record's cost is unknown when:
+
+- its model is not in the table, or the record is older than the model's first
+  known price
+- its timestamp is missing or malformed
+- it used an option the table has no price for: fast mode on a model without a
+  published fast price, priority or batch service, or US-only inference
+- the source reported tokens that belong to no token bucket
+- the amount overflows
+
+Known limits:
+
+- Requests sent through Amazon Bedrock or Google Cloud are priced at Anthropic
+  list prices when they use the same model ids as the Anthropic API. Regional
+  premiums on those platforms cannot be detected.
+- Prices change at the start of a UTC day, because Anthropic publishes dates
+  without a time.
+- Server tools other than web search are not charged for. Web fetch is free,
+  but code execution time is not recorded.
+- Records stored by versions that did not read `speed`, `service_tier`, and
+  `inference_geo` are priced at standard rates until their transcripts are
+  scanned again.
 
 ## Store
 

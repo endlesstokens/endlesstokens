@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+use std::fmt;
+
 use eltk_collector::CollectorScanResult;
-use eltk_core::{MeteredUsage, UsageRecord};
+use eltk_core::{MeteredUsage, UsageRecord, UsdNanos};
 use serde_json::json;
 
 pub(crate) fn scan_totals_json(totals: ScanTotals) -> serde_json::Value {
@@ -103,11 +105,104 @@ impl ScanTotals {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CostTotals {
+    /// Sum over records with a known cost. `None` when there are records but
+    /// none has a known cost, or when the sum overflows.
+    known_nanos_usd: Option<i64>,
+    unknown_records: u64,
+}
+
+impl CostTotals {
+    pub(crate) fn from_records(records: &[UsageRecord]) -> Self {
+        let known = records
+            .iter()
+            .filter_map(|record| record.cost.amount_nanos_usd)
+            .map(UsdNanos::as_i64)
+            .collect::<Vec<_>>();
+        let known_nanos_usd = if known.is_empty() && !records.is_empty() {
+            None
+        } else {
+            known.iter().copied().try_fold(0, i64::checked_add)
+        };
+
+        Self {
+            known_nanos_usd,
+            unknown_records: (records.len() - known.len()) as u64,
+        }
+    }
+
+    pub(crate) fn json(self) -> serde_json::Value {
+        json!({
+            "known_nanos_usd": self.known_nanos_usd,
+            "unknown_records": self.unknown_records,
+        })
+    }
+}
+
+impl fmt::Display for CostTotals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.known_nanos_usd {
+            Some(nanos) => {
+                let usd = nanos as f64 / UsdNanos::NANOS_PER_USD as f64;
+                write!(f, "total cost: ${usd:.6}")?;
+                if self.unknown_records > 0 {
+                    f.write_str(" (partial)")?;
+                }
+            }
+            None => f.write_str("total cost: unknown")?,
+        }
+        write!(f, "\nrecords with unknown cost: {}", self.unknown_records)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::test_record_with_usage;
-    use eltk_core::TokenUsage;
+    use crate::test_support::{test_record, test_record_with_usage};
+    use eltk_core::{CostInfo, TokenUsage};
+
+    fn cost_totals(amounts: &[Option<i64>]) -> CostTotals {
+        let records = amounts
+            .iter()
+            .map(|amount| {
+                let mut record = test_record();
+                if let Some(nanos) = amount {
+                    record.cost = CostInfo::reported(UsdNanos::new(*nanos));
+                }
+                record
+            })
+            .collect::<Vec<_>>();
+        CostTotals::from_records(&records)
+    }
+
+    #[test]
+    fn cost_totals_mark_partial_and_unknown_sums() {
+        assert_eq!(
+            cost_totals(&[]).to_string(),
+            "total cost: $0.000000\nrecords with unknown cost: 0"
+        );
+        assert_eq!(
+            cost_totals(&[Some(1_250_000_000), Some(500_000)]).to_string(),
+            "total cost: $1.250500\nrecords with unknown cost: 0"
+        );
+        assert_eq!(
+            cost_totals(&[Some(1_250_000_000), None]).to_string(),
+            "total cost: $1.250000 (partial)\nrecords with unknown cost: 1"
+        );
+        assert_eq!(
+            cost_totals(&[None, None]).to_string(),
+            "total cost: unknown\nrecords with unknown cost: 2"
+        );
+    }
+
+    #[test]
+    fn cost_total_overflow_is_unknown() {
+        assert_eq!(
+            cost_totals(&[Some(i64::MAX), Some(1)]).json(),
+            json!({"known_nanos_usd": null, "unknown_records": 0})
+        );
+    }
 
     #[test]
     fn scan_totals_saturate_on_overflow() {

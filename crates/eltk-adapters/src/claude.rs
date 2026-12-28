@@ -10,15 +10,15 @@ use std::{
 
 use eltk_core::{
     AdapterError, AdapterResult, AgentId, CostConfidence, CostInfo, CostSource, DedupIdentity,
-    DedupScope, IdentityConfidence, MeteredUsage, ProviderId, RecordQuality, RecordWarning,
-    ScanConfig, ScanSourceStats, ServerToolUsage, SourceCursor, SourceKind, SourceProvenance,
-    SourceScan, StableUsageKey, Timestamp, TimestampConfidence, TokenUsage, UsageActor,
-    UsageAdapter, UsageContext, UsageRecord, UsageRecordParts, UsageRecordSink, UsageSource,
-    UsdNanos,
+    DedupScope, IdentityConfidence, MeteredUsage, ModelVariant, ProviderId, RecordQuality,
+    RecordWarning, ScanConfig, ScanSourceStats, ServerToolUsage, SourceCursor, SourceKind,
+    SourceProvenance, SourceScan, StableUsageKey, Timestamp, TimestampConfidence, TokenUsage,
+    UsageActor, UsageAdapter, UsageContext, UsageRecord, UsageRecordParts, UsageRecordSink,
+    UsageSource, UsdNanos,
 };
 use serde_json::Value;
 
-pub const CLAUDE_CODE_PARSER_VERSION: &str = "claude-code-jsonl-v1";
+pub const CLAUDE_CODE_PARSER_VERSION: &str = "claude-code-jsonl-v2";
 
 const CURSOR_CHECKSUM_BYTES: u64 = 4096;
 
@@ -96,6 +96,7 @@ impl ClaudeCodeAdapter {
             return Ok(ParsedClaudeLine::Ignored);
         };
         let mut warnings = Vec::new();
+        let model_variant = model_variant_from_usage(usage);
         let usage = metered_usage_from_value(usage, &mut warnings);
 
         if is_api_error_message {
@@ -195,7 +196,7 @@ impl ClaudeCodeAdapter {
                 dedup,
                 observed_at,
                 source: source_provenance,
-                actor: actor_from_model(model),
+                actor: actor_from_model(model, model_variant),
                 context: UsageContext {
                     session_id: object
                         .get("sessionId")
@@ -475,11 +476,32 @@ fn cost_from_value(value: &Value) -> CostInfo {
         .unwrap_or_else(CostInfo::unknown)
 }
 
-fn actor_from_model(model: Option<&str>) -> UsageActor {
+/// Request options that change what the request is billed at.
+fn model_variant_from_usage(usage: &serde_json::Map<String, Value>) -> Option<ModelVariant> {
+    let text = |name| usage.get(name).and_then(Value::as_str);
+
+    // US-only inference costs more. The record has no geography field, so mark
+    // the variant to keep the request from being priced at the global rate.
+    if text("inference_geo") == Some("us") {
+        return Some(ModelVariant::Unknown("inference_geo:us".to_owned()));
+    }
+
+    match (text("service_tier"), text("speed")) {
+        (Some("priority"), _) => Some(ModelVariant::Priority),
+        (Some("batch"), _) => Some(ModelVariant::Unknown("batch".to_owned())),
+        (_, Some("fast")) => Some(ModelVariant::Fast),
+        (_, Some("standard")) => Some(ModelVariant::Standard),
+        (_, Some(speed)) => Some(ModelVariant::Unknown(speed.to_owned())),
+        (_, None) => None,
+    }
+}
+
+fn actor_from_model(model: Option<&str>, model_variant: Option<ModelVariant>) -> UsageActor {
     let mut actor = UsageActor::new(AgentId::claude_code(), "Claude Code");
     actor.provider = Some(ProviderId::anthropic());
     actor.model_raw = model.map(str::to_owned);
     actor.model_normalized = model.map(str::to_owned);
+    actor.model_variant = model_variant;
     actor
 }
 

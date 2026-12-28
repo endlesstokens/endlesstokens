@@ -10,6 +10,7 @@ pub mod adapter;
 pub mod context;
 pub mod cost;
 pub mod identity;
+pub mod pricing;
 pub mod quality;
 pub mod record;
 pub mod source;
@@ -23,6 +24,7 @@ pub use adapter::{
 pub use context::{ModelVariant, UsageActor, UsageContext};
 pub use cost::{CostInfo, CostSource, UsdNanos};
 pub use identity::{AgentId, DedupIdentity, DedupScope, ProviderId, StableUsageKey, UsageRecordId};
+pub use pricing::{PRICING_VERSION, price_record};
 pub use quality::{
     CostConfidence, IdentityConfidence, RecordQuality, RecordWarning, TimestampConfidence,
 };

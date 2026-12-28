@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, error::Error, fmt, path::PathBuf};
 
 use eltk_core::{
     AdapterError, AdapterResult, AgentId, ScanConfig, ScanExcludedUsageStats, ScanSourceStats,
-    SourceCursor, UsageAdapter, UsageRecord, UsageSource,
+    SourceCursor, UsageAdapter, UsageRecord, UsageSource, price_record,
 };
 use eltk_store::{StoreError, StoreMutation, StoreResult, UsageStore};
 
@@ -186,6 +186,7 @@ where
     }
 
     records = merge_records(records);
+    records.iter_mut().for_each(price_record);
     stats.records_after_merge = records.len() as u64;
 
     CollectorScanResult {
@@ -200,7 +201,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eltk_core::{AdapterError, SourceKind, UsageRecordSink};
+    use eltk_core::{
+        AdapterError, CostInfo, PRICING_VERSION, SourceKind, UsageRecordSink, UsdNanos,
+    };
     use eltk_store::{StoreMutation, UsageStore};
     use std::{
         fs,
@@ -208,6 +211,40 @@ mod tests {
         process,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn stores_calculated_costs_for_merged_records() {
+        let root = TestRoot::new("calculated-costs");
+        root.write_jsonl(
+            "projects/example/session.jsonl",
+            [
+                streamed_record("msg-1", "req-1", 10, 1),
+                streamed_record("msg-1", "req-1", 25, 2),
+            ]
+            .join("\n"),
+        );
+        let mut store = UsageStore::open(root.path().join("usage.db")).unwrap();
+
+        collect_claude_records_into_store(
+            &ScanConfig {
+                roots: vec![root.path().to_owned()],
+            },
+            &mut store,
+        )
+        .unwrap();
+
+        let records = store.list_usage_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].cost,
+            CostInfo::calculated(
+                UsdNanos::new(25 * 3_000),
+                "claude-sonnet-4-20250514",
+                PRICING_VERSION,
+                Some("2025-05-22".into()),
+            )
+        );
+    }
 
     #[test]
     fn collects_and_merges_claude_records_from_configured_root() {

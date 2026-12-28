@@ -1,5 +1,9 @@
 {
   "agent": "claude_code",
+  "cost": {
+    "known_nanos_usd": 66000,
+    "unknown_records": 1
+  },
   "format": "eltk_scan_v1",
   "include_excluded": true,
   "source_errors": [],
