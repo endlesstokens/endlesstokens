@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod export;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -20,6 +22,8 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
     types::Type,
 };
+
+pub use export::{ExportError, ExportedRecord, format_export, parse_export};
 
 pub const CRATE_NAME: &str = "eltk-store";
 
@@ -148,7 +152,7 @@ impl UsageStore {
         validate_record_id(record)?;
 
         let transaction = self.connection.transaction()?;
-        let outcome = upsert_usage_record_in_transaction(&transaction, record)?;
+        let outcome = upsert_usage_record_in_transaction(&transaction, record, None)?;
         transaction.commit()?;
 
         Ok(outcome)
@@ -162,7 +166,11 @@ impl UsageStore {
         let transaction = self.connection.transaction()?;
         let mut mutation = StoreMutation::default();
         for record in records {
-            mutation.record(upsert_usage_record_in_transaction(&transaction, record)?);
+            mutation.record(upsert_usage_record_in_transaction(
+                &transaction,
+                record,
+                None,
+            )?);
         }
         transaction.commit()?;
 
@@ -200,28 +208,85 @@ impl UsageStore {
                 .is_none_or(|version| **version == stored.source.parser_version)
         });
         let merged = merge(comparable.chain(records).cloned().collect());
-        let kept = merged
-            .iter()
-            .map(|record| &record.id)
-            .collect::<BTreeSet<_>>();
-
-        let mut mutation = StoreMutation::default();
-        for id in stored.keys().filter(|id| !kept.contains(id)) {
-            transaction.execute("DELETE FROM usage_records WHERE id = ?1", [id.as_str()])?;
-            mutation.removed += 1;
-        }
-        for record in &merged {
-            if stored
-                .get(&record.id)
-                .is_some_and(|stored| differs_only_by_ingestion_time(stored, record))
-            {
-                continue;
-            }
-            mutation.record(upsert_usage_record_in_transaction(&transaction, record)?);
-        }
+        let mutation = save_merged_records(&transaction, &stored, &merged, &BTreeMap::new())?;
         for (path, cursor) in cursors {
             save_source_cursor(&transaction, agent, path, cursor)?;
         }
+        transaction.commit()?;
+
+        Ok(mutation)
+    }
+
+    /// Every stored record with the ID of the machine that recorded it.
+    pub fn export_usage_records(&self) -> StoreResult<Vec<ExportedRecord>> {
+        // Keeps a scan in another process from changing records between queries.
+        let _snapshot = self.connection.unchecked_transaction()?;
+        let mut machine_ids = self
+            .connection
+            .prepare("SELECT id, machine_id FROM usage_records")?
+            .query_map([], |row| {
+                Ok((UsageRecordId::from(row.get::<_, String>(0)?), row.get(1)?))
+            })?
+            .collect::<Result<BTreeMap<_, String>, _>>()?;
+
+        Ok(self
+            .list_usage_records()?
+            .into_iter()
+            .map(|usage_record| ExportedRecord {
+                machine_id: machine_ids
+                    .remove(&usage_record.id)
+                    .expect("both queries read the same snapshot"),
+                usage_record,
+            })
+            .collect())
+    }
+
+    /// Merges exported records with the stored records they may duplicate.
+    ///
+    /// New records keep their exported machine ID. When the same record was read
+    /// by two parser versions, the exported one replaces the stored one only if it
+    /// has `current_parser_version`, so an old export cannot undo newer parsing.
+    ///
+    /// `merge` receives the imported records first, followed by the related stored
+    /// records, so a merge that prefers later records on a tie keeps stored ones.
+    pub fn import_usage_records(
+        &mut self,
+        records: &[ExportedRecord],
+        current_parser_version: &str,
+        merge: impl FnOnce(Vec<UsageRecord>) -> Vec<UsageRecord>,
+    ) -> StoreResult<StoreMutation> {
+        let mut machine_ids = BTreeMap::new();
+        let mut incoming = Vec::with_capacity(records.len());
+        for record in records {
+            validate_record_id(&record.usage_record)?;
+            machine_ids.insert(&record.usage_record.id, record.machine_id.as_str());
+            incoming.push(record.usage_record.clone());
+        }
+
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = load_related_usage_records(&transaction, &incoming)?;
+        let mut replaced = BTreeSet::new();
+        incoming.retain(|record| {
+            let same_parser = stored
+                .get(&record.id)
+                .is_none_or(|stored| stored.source.parser_version == record.source.parser_version);
+            if same_parser {
+                return true;
+            }
+            let is_current = record.source.parser_version == current_parser_version;
+            if is_current {
+                replaced.insert(record.id.clone());
+            }
+            is_current
+        });
+        let comparable = stored
+            .values()
+            .filter(|stored| !replaced.contains(&stored.id))
+            .cloned();
+        let merged = merge(incoming.into_iter().chain(comparable).collect());
+        let mutation = save_merged_records(&transaction, &stored, &merged, &machine_ids)?;
         transaction.commit()?;
 
         Ok(mutation)
@@ -360,6 +425,39 @@ WHERE id = ?1 OR (dedup_agent = ?2 AND context_message_id = ?3)"
     Ok(related)
 }
 
+fn save_merged_records(
+    transaction: &Transaction<'_>,
+    stored: &BTreeMap<UsageRecordId, UsageRecord>,
+    merged: &[UsageRecord],
+    machine_ids: &BTreeMap<&UsageRecordId, &str>,
+) -> StoreResult<StoreMutation> {
+    let kept = merged
+        .iter()
+        .map(|record| &record.id)
+        .collect::<BTreeSet<_>>();
+
+    let mut mutation = StoreMutation::default();
+    for id in stored.keys().filter(|id| !kept.contains(id)) {
+        transaction.execute("DELETE FROM usage_records WHERE id = ?1", [id.as_str()])?;
+        mutation.removed += 1;
+    }
+    for record in merged {
+        if stored
+            .get(&record.id)
+            .is_some_and(|stored| differs_only_by_ingestion_time(stored, record))
+        {
+            continue;
+        }
+        let machine_id = machine_ids.get(&record.id).copied();
+        mutation.record(upsert_usage_record_in_transaction(
+            transaction,
+            record,
+            machine_id,
+        )?);
+    }
+    Ok(mutation)
+}
+
 fn differs_only_by_ingestion_time(stored: &UsageRecord, record: &UsageRecord) -> bool {
     let mut record = record.clone();
     record
@@ -397,9 +495,11 @@ fn save_source_cursor(
     Ok(())
 }
 
+/// `machine_id` applies only to a new row and defaults to this database's ID.
 fn upsert_usage_record_in_transaction(
     transaction: &Transaction<'_>,
     record: &UsageRecord,
+    machine_id: Option<&str>,
 ) -> StoreResult<UpsertOutcome> {
     let existed = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM usage_records WHERE id = ?1)",
@@ -407,7 +507,7 @@ fn upsert_usage_record_in_transaction(
         |row| row.get::<_, bool>(0),
     )?;
 
-    upsert_main_usage_record(transaction, record)?;
+    upsert_main_usage_record(transaction, record, machine_id)?;
     replace_server_tool_usage(transaction, record)?;
     replace_record_warnings(transaction, record)?;
 
@@ -421,6 +521,7 @@ fn upsert_usage_record_in_transaction(
 fn upsert_main_usage_record(
     transaction: &Transaction<'_>,
     record: &UsageRecord,
+    machine_id: Option<&str>,
 ) -> StoreResult<()> {
     let stable_key = StableKeyColumns::from_stable_key(&record.dedup.stable_key)?;
     let source_kind = SourceKindColumns::from_source_kind(&record.source.source_kind);
@@ -547,6 +648,7 @@ fn upsert_main_usage_record(
             identity_confidence_to_str(record.quality.identity_confidence),
             timestamp_confidence_to_str(record.quality.timestamp_confidence),
             cost_confidence_to_str(record.quality.cost_confidence),
+            machine_id,
         ],
     )?;
 
@@ -1553,7 +1655,7 @@ INSERT INTO usage_records (
     ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50,
     ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60,
     ?61, ?62, ?63, ?64, ?65, ?66, ?67, ?68,
-    (SELECT machine_id FROM machine)
+    COALESCE(?69, (SELECT machine_id FROM machine))
 )
 ON CONFLICT(id) DO UPDATE SET
     dedup_scope = excluded.dedup_scope,
@@ -2086,7 +2188,122 @@ mod tests {
         assert_eq!(store.list_usage_records().unwrap(), vec![reread]);
     }
 
-    fn full_usage_record(message_id: &str, request_id: &str, observed_at: &str) -> UsageRecord {
+    const PARSER: &str = "claude-jsonl-v1";
+
+    fn exported(machine_id: &str, usage_record: &UsageRecord) -> ExportedRecord {
+        ExportedRecord {
+            machine_id: machine_id.to_owned(),
+            usage_record: usage_record.clone(),
+        }
+    }
+
+    #[test]
+    fn import_keeps_each_records_machine_and_repeats_without_changes() {
+        let mut store = UsageStore::open_memory().unwrap();
+        let own_id = store.machine_id().unwrap();
+        let records = [
+            exported(
+                "laptop",
+                &full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z"),
+            ),
+            exported(
+                "desktop",
+                &full_usage_record("msg_2", "req_2", "2026-06-12T12:01:00Z"),
+            ),
+        ];
+
+        let first = store
+            .import_usage_records(&records, PARSER, |records| records)
+            .unwrap();
+        assert_eq!(first.inserted, 2);
+        assert_eq!(store.export_usage_records().unwrap(), records);
+        assert_eq!(store.machine_id().unwrap(), own_id);
+
+        let last_wins = |records: Vec<UsageRecord>| {
+            records
+                .into_iter()
+                .map(|record| (record.id.clone(), record))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .collect()
+        };
+        let mut tied = records.clone();
+        tied[0].usage_record.context.project = None;
+        for repeated in [&records, &tied] {
+            let mutation = store
+                .import_usage_records(repeated, PARSER, last_wins)
+                .unwrap();
+            assert_eq!(mutation, StoreMutation::default());
+        }
+        assert_eq!(store.export_usage_records().unwrap(), records);
+    }
+
+    #[test]
+    fn import_updates_keep_the_stored_machine() {
+        let mut store = UsageStore::open_memory().unwrap();
+        let mut record = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
+        store.upsert_usage_record(&record).unwrap();
+        record.usage.tokens.output_tokens += 1;
+
+        let mutation = store
+            .import_usage_records(&[exported("laptop", &record)], PARSER, |mut records| {
+                records.truncate(1);
+                records
+            })
+            .unwrap();
+
+        assert_eq!(mutation.updated, 1);
+        assert_eq!(
+            store.export_usage_records().unwrap(),
+            [exported(&store.machine_id().unwrap(), &record)]
+        );
+    }
+
+    #[test]
+    fn import_only_replaces_another_parser_version_with_the_current_one() {
+        for (imported_version, replaces) in [("old", false), ("current", true)] {
+            let mut store = UsageStore::open_memory().unwrap();
+            let stored = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
+            store.upsert_usage_record(&stored).unwrap();
+            let mut imported = stored.clone();
+            imported.source.parser_version = imported_version.to_owned();
+            imported.usage.tokens.input_tokens = 1;
+
+            store
+                .import_usage_records(&[exported("laptop", &imported)], "current", |records| {
+                    assert_eq!(records.len(), 1);
+                    records
+                })
+                .unwrap();
+
+            let expected = if replaces { imported } else { stored };
+            assert_eq!(store.list_usage_records().unwrap(), [expected]);
+        }
+    }
+
+    #[test]
+    fn failed_import_changes_nothing() {
+        let mut store = UsageStore::open_memory().unwrap();
+        let good = full_usage_record("msg_1", "req_1", "2026-06-12T12:00:00Z");
+        let mut bad = full_usage_record("msg_2", "req_2", "2026-06-12T12:01:00Z");
+        bad.usage.extra_total_tokens = u64::MAX;
+
+        store
+            .import_usage_records(
+                &[exported("laptop", &good), exported("laptop", &bad)],
+                PARSER,
+                |records| records,
+            )
+            .unwrap_err();
+
+        assert_eq!(store.usage_record_count().unwrap(), 0);
+    }
+
+    pub(crate) fn full_usage_record(
+        message_id: &str,
+        request_id: &str,
+        observed_at: &str,
+    ) -> UsageRecord {
         let mut record = usage_record_with_stable_key(
             observed_at,
             StableUsageKey::ClaudeMessageRequest {
@@ -2099,7 +2316,10 @@ mod tests {
         record
     }
 
-    fn usage_record_with_stable_key(observed_at: &str, stable_key: StableUsageKey) -> UsageRecord {
+    pub(crate) fn usage_record_with_stable_key(
+        observed_at: &str,
+        stable_key: StableUsageKey,
+    ) -> UsageRecord {
         UsageRecord::from_parts(UsageRecordParts {
             dedup: DedupIdentity::new(
                 DedupScope::Global,

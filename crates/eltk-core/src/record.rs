@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     context::{UsageActor, UsageContext},
     cost::CostInfo,
@@ -10,7 +12,8 @@ use crate::{
     usage::MeteredUsage,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageRecord {
     pub id: UsageRecordId,
     pub dedup: DedupIdentity,

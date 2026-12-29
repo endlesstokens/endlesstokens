@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Timestamp(String);
 
 impl Timestamp {
@@ -33,7 +35,7 @@ impl From<String> for Timestamp {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct CalendarDate(String);
 
 impl CalendarDate {

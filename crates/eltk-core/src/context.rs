@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+use serde::{Deserialize, Serialize};
+
 use crate::identity::{AgentId, ProviderId};
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageActor {
     pub agent: AgentId,
     pub agent_display_name: String,
@@ -37,7 +40,8 @@ impl UsageActor {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelVariant {
     Standard,
     Fast,
@@ -45,7 +49,8 @@ pub enum ModelVariant {
     Unknown(String),
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageContext {
     pub session_id: Option<String>,
     pub parent_session_id: Option<String>,

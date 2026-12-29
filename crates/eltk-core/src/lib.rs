@@ -23,7 +23,9 @@ pub use adapter::{
 };
 pub use context::{ModelVariant, UsageActor, UsageContext};
 pub use cost::{CostInfo, CostSource, UsdNanos};
-pub use identity::{AgentId, DedupIdentity, DedupScope, ProviderId, StableUsageKey, UsageRecordId};
+pub use identity::{
+    AgentId, DedupIdentity, DedupScope, ProviderId, StableUsageKey, UsageRecordId, fnv1a_128_hex,
+};
 pub use pricing::{PRICING_VERSION, price_record};
 pub use quality::{
     CostConfidence, IdentityConfidence, RecordQuality, RecordWarning, TimestampConfidence,

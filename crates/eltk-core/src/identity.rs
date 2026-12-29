@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct UsageRecordId(String);
 
 impl UsageRecordId {
@@ -11,7 +13,10 @@ impl UsageRecordId {
     }
 
     pub fn from_dedup_identity(dedup: &DedupIdentity) -> Self {
-        stable_id_from_bytes(dedup.canonical_string().as_bytes())
+        Self(format!(
+            "ur_{}",
+            fnv1a_128_hex(dedup.canonical_string().as_bytes())
+        ))
     }
 
     pub fn as_str(&self) -> &str {
@@ -37,7 +42,7 @@ impl From<String> for UsageRecordId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct AgentId(String);
 
 impl AgentId {
@@ -76,7 +81,7 @@ impl From<String> for AgentId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ProviderId(String);
 
 impl ProviderId {
@@ -119,7 +124,8 @@ impl From<String> for ProviderId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DedupIdentity {
     pub scope: DedupScope,
     pub agent: AgentId,
@@ -171,7 +177,8 @@ impl DedupIdentity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DedupScope {
     Global,
     Machine,
@@ -188,7 +195,8 @@ impl DedupScope {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum StableUsageKey {
     ClaudeMessageRequest {
         message_id: String,
@@ -291,7 +299,8 @@ fn append_optional_u64(canonical: &mut String, name: &str, value: Option<u64>) {
     }
 }
 
-fn stable_id_from_bytes(bytes: &[u8]) -> UsageRecordId {
+/// The 128-bit FNV-1a hash of `bytes` as 32 lowercase hex digits.
+pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
     const FNV_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -301,7 +310,7 @@ fn stable_id_from_bytes(bytes: &[u8]) -> UsageRecordId {
         hash = hash.wrapping_mul(FNV_PRIME);
     }
 
-    UsageRecordId::new(format!("ur_{hash:032x}"))
+    format!("{hash:032x}")
 }
 
 #[cfg(test)]
