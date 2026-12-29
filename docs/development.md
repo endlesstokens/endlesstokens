@@ -40,7 +40,8 @@ own database at `target/dev/endlesstokens.db`, so worktrees do not share data an
 
 - Debug builds ignore `ELTK_CONFIG` and your personal config file.
 - `cargo run --release` uses `dev/config.toml`, which `.cargo/config.toml`
-  selects.
+  selects. `config set` in such a run edits that tracked file.
+- `config set` in a debug build changes nothing unless you pass `--config`.
 
 An explicit `--store` or `--config` still wins. `target/release/eltk` started
 without Cargo behaves like an installed copy and writes to your real database.

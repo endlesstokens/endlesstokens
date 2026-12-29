@@ -7,7 +7,8 @@
 [store]
 # Storage is enabled by default. Set enabled = false to make scans read-only.
 enabled = true
-# Relative paths are resolved from this config file's directory.
+# Relative paths are resolved from this config file's directory, and ~/ is your
+# home directory. `eltk config set store <PATH>` changes this value.
 path = "endlesstokens.db"
 
 [scan]
@@ -18,6 +19,8 @@ include_api_errors = false
 [adapters.claude_code]
 enabled = true
 use_claude_config_dir = true
+# Used when neither `scan --root` nor CLAUDE_CONFIG_DIR is set.
+# `eltk config set sources <PATH>...` replaces this list.
 transcript_dirs = [
     "~/.claude/projects",
     "~/.config/claude/projects",
