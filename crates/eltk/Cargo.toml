@@ -12,9 +12,11 @@ readme.workspace = true
 description = "EndlessTokens command-line interface."
 
 [dependencies]
+eltk-adapters = { path = "../eltk-adapters" }
 eltk-collector = { path = "../eltk-collector" }
 eltk-core = { path = "../eltk-core" }
 eltk-store = { path = "../eltk-store" }
 serde.workspace = true
 serde_json = "1.0"
 toml.workspace = true
+toml_edit.workspace = true

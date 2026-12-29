@@ -11,7 +11,9 @@ use serde_json::json;
 
 use crate::{
     CliError, Command, OutputFormat,
-    config::{LoadedConfig, ensure_store_parent, load_config, resolve_store_path},
+    config::{
+        LoadedConfig, ensure_store_parent, load_config, resolve_scan_roots, resolve_store_path,
+    },
     totals::{CostTotals, ScanTotals, scan_totals_json},
 };
 
@@ -115,7 +117,7 @@ pub(crate) fn run_scan(options: ScanOptions) -> Result<String, CliError> {
     let loaded_config = load_config(options.config_path.as_deref())?;
     let store = resolve_store(&options, &loaded_config)?;
     let config = ScanConfig {
-        roots: options.roots,
+        roots: resolve_scan_roots(options.roots, &loaded_config).0,
     };
 
     let (result, store_report) = match store {

@@ -39,6 +39,11 @@ database.
 `report daily` shows usage and cost per UTC day and takes the same options. See
 [docs/report-daily.md](docs/report-daily.md) for the output rules and JSON format.
 
+`config` shows the store path and scan sources in use. `config set store <PATH>`
+and `config set sources <PATH>...` change them in the config file and keep its
+other content and comments. Development builds need `--config <PATH>` to change a
+file. `scan --root` and `CLAUDE_CONFIG_DIR` take priority over configured sources.
+
 Repeated scans into the same database read only the lines added since the last
 scan, and their totals cover only those lines. A transcript that was replaced,
 truncated, or changed near the last read position is read again in full. Use
