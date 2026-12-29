@@ -64,6 +64,9 @@ dependencies = [
 [[package]]
 name = "eltk-core"
 version = "0.0.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "eltk-reporter"
@@ -86,6 +89,8 @@ version = "0.0.0"
 dependencies = [
  "eltk-core",
  "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

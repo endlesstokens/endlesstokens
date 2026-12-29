@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use eltk_adapters::ClaudeCodeAdapter;
+use eltk_adapters::{CLAUDE_CODE_PARSER_VERSION, ClaudeCodeAdapter};
 use std::{collections::BTreeMap, error::Error, fmt, path::PathBuf};
 
 use eltk_core::{
     AdapterError, AdapterResult, AgentId, ScanConfig, ScanExcludedUsageStats, ScanSourceStats,
     SourceCursor, UsageAdapter, UsageRecord, UsageSource, price_record,
 };
-use eltk_store::{StoreError, StoreMutation, StoreResult, UsageStore};
+use eltk_store::{ExportedRecord, StoreError, StoreMutation, StoreResult, UsageStore};
 
 use crate::dedup::merge_claude_records;
 
@@ -88,6 +88,13 @@ pub fn store_collected_records(
         &result.cursors,
         merge_claude_records,
     )
+}
+
+pub fn import_records_into_store(
+    records: &[ExportedRecord],
+    store: &mut UsageStore,
+) -> StoreResult<StoreMutation> {
+    store.import_usage_records(records, CLAUDE_CODE_PARSER_VERSION, merge_claude_records)
 }
 
 pub type CollectorResult<T> = Result<T, CollectorError>;

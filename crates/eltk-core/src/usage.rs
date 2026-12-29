@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeteredUsage {
     pub tokens: TokenUsage,
     pub server_tools: ServerToolUsage,
@@ -31,7 +34,8 @@ impl MeteredUsage {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -110,7 +114,8 @@ impl TokenUsage {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerToolUsage {
     pub web_search_requests: u64,
     pub other: BTreeMap<String, u64>,

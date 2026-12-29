@@ -62,6 +62,18 @@ computer and does not affect how duplicates are found. It lives in the database:
 deleting the database creates a new ID on the next scan, and copying the database
 to another computer copies the ID too.
 
+Write every stored record to a file, or load such a file into a database:
+
+```sh
+cargo run -p eltk -- export backup.jsonl
+cargo run -p eltk -- import backup.jsonl
+```
+
+`export` never overwrites a file. Its output contains working directories, git
+branches, and file paths. Importing a file again changes nothing, and a damaged
+file is rejected before anything is written. See
+[docs/export-format.md](docs/export-format.md) for the format and import rules.
+
 By default, `scan` excludes synthetic and API-error rows from displayed totals
 and reports their token buckets separately. Use `--include-excluded` when you
 want displayed totals to include those observed rows, such as subscription
