@@ -36,6 +36,9 @@ specific store. `report --from <DATE> --to <DATE> --model <MODEL>` narrows the
 stored rows before totals are calculated. `report` does not create a missing
 database.
 
+`report daily` shows usage and cost per UTC day and takes the same options. See
+[docs/report-daily.md](docs/report-daily.md) for the output rules and JSON format.
+
 Repeated scans into the same database read only the lines added since the last
 scan, and their totals cover only those lines. A transcript that was replaced,
 truncated, or changed near the last read position is read again in full. Use

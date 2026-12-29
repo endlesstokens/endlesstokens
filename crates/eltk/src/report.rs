@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+mod daily;
+
 use std::path::PathBuf;
 
+use daily::{daily_usage, format_daily_report, format_daily_report_json};
 use eltk_core::{UsageRecord, price_record};
 use eltk_store::UsageStore;
 use serde_json::json;
@@ -14,6 +17,7 @@ use crate::{
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReportOptions {
+    daily: bool,
     output_format: OutputFormat,
     config_path: Option<PathBuf>,
     store_path: Option<PathBuf>,
@@ -41,6 +45,7 @@ struct ReportFilters {
 pub(crate) fn parse_report_args(
     args: impl IntoIterator<Item = String>,
 ) -> Result<Command, CliError> {
+    let mut daily = false;
     let mut output_format = OutputFormat::Text;
     let mut config_path = None;
     let mut store_path = None;
@@ -50,6 +55,7 @@ pub(crate) fn parse_report_args(
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(Command::ReportHelp),
+            "daily" => daily = true,
             "--json" => output_format = OutputFormat::Json,
             "--from" => {
                 let Some(value) = args.next() else {
@@ -114,6 +120,7 @@ pub(crate) fn parse_report_args(
     validate_report_filters(&filters)?;
 
     Ok(Command::Report(ReportOptions {
+        daily,
         output_format,
         config_path,
         store_path,
@@ -171,6 +178,14 @@ pub(crate) fn run_report(options: ReportOptions) -> Result<String, CliError> {
     records.iter_mut().for_each(price_record);
     let report = StoredUsageReport::from_filtered_records(path, &records, options.filters);
 
+    if options.daily {
+        let days = daily_usage(records);
+        return Ok(match options.output_format {
+            OutputFormat::Text => format_daily_report(&report, &days),
+            OutputFormat::Json => format_daily_report_json(&report, &days),
+        });
+    }
+
     Ok(match options.output_format {
         OutputFormat::Text => format_report(&report),
         OutputFormat::Json => format_report_json(&report),
@@ -179,7 +194,7 @@ pub(crate) fn run_report(options: ReportOptions) -> Result<String, CliError> {
 
 pub(crate) fn report_help_text() -> String {
     format!(
-        "{program} report\n\nReport stored usage totals.\n\nUsage: {program} report [OPTIONS]\n\nOptions:\n      --config <PATH>  Read configuration from a TOML file\n      --store <PATH>   Read usage records from this SQLite database\n      --from <VALUE>   Include records observed at or after this date/timestamp\n      --to <VALUE>     Include records observed at or before this date/timestamp\n      --model <MODEL>  Include records for this model only\n      --json           Print machine-readable JSON\n  -h, --help           Print help",
+        "{program} report\n\nReport stored usage totals.\n\nUsage: {program} report [daily] [OPTIONS]\n\nArguments:\n  daily            Show usage and cost per UTC day\n\nOptions:\n      --config <PATH>  Read configuration from a TOML file\n      --store <PATH>   Read usage records from this SQLite database\n      --from <VALUE>   Include records observed at or after this date/timestamp\n      --to <VALUE>     Include records observed at or before this date/timestamp\n      --model <MODEL>  Include records for this model only\n      --json           Print machine-readable JSON\n  -h, --help           Print help",
         program = eltk_core::CLI_NAME
     )
 }
@@ -288,14 +303,8 @@ fn optional_report_value(value: Option<&str>) -> &str {
 fn format_report_json(report: &StoredUsageReport) -> String {
     let value = json!({
         "format": "eltk_report_v1",
-        "store": {
-            "path": report.path.to_string_lossy(),
-        },
-        "filters": {
-            "from": report.filters.from.as_deref(),
-            "to": report.filters.to.as_deref(),
-            "model": report.filters.model.as_deref(),
-        },
+        "store": report_store_json(report),
+        "filters": report_filters_json(&report.filters),
         "records": report.record_count,
         "first_observed_at": report.first_observed_at,
         "last_observed_at": report.last_observed_at,
@@ -304,6 +313,20 @@ fn format_report_json(report: &StoredUsageReport) -> String {
     });
 
     serde_json::to_string_pretty(&value).expect("report json is serializable")
+}
+
+fn report_store_json(report: &StoredUsageReport) -> serde_json::Value {
+    json!({
+        "path": report.path.to_string_lossy(),
+    })
+}
+
+fn report_filters_json(filters: &ReportFilters) -> serde_json::Value {
+    json!({
+        "from": filters.from.as_deref(),
+        "to": filters.to.as_deref(),
+        "model": filters.model.as_deref(),
+    })
 }
 
 impl ReportFilters {
@@ -419,7 +442,7 @@ mod tests {
     fn report_help_lists_store_options() {
         let help = report_help_text();
 
-        assert!(help.contains("eltk report"));
+        assert!(help.contains("eltk report [daily]"));
         assert!(help.contains("--config <PATH>"));
         assert!(help.contains("--store <PATH>"));
         assert!(help.contains("--from <VALUE>"));
@@ -447,6 +470,7 @@ mod tests {
         assert_eq!(
             command,
             Command::Report(ReportOptions {
+                daily: false,
                 output_format: OutputFormat::Json,
                 config_path: Some(PathBuf::from("/tmp/eltk.toml")),
                 store_path: Some(PathBuf::from("/tmp/usage.db")),
