@@ -110,7 +110,7 @@ pub(crate) struct CostTotals {
     /// Sum over records with a known cost. `None` when there are records but
     /// none has a known cost, or when the sum overflows.
     known_nanos_usd: Option<i64>,
-    unknown_records: u64,
+    pub(crate) unknown_records: u64,
 }
 
 impl CostTotals {
@@ -132,6 +132,19 @@ impl CostTotals {
         }
     }
 
+    pub(crate) fn amount_text(&self) -> String {
+        let Some(nanos) = self.known_nanos_usd else {
+            return "unknown".to_owned();
+        };
+        let usd = nanos as f64 / UsdNanos::NANOS_PER_USD as f64;
+        let partial = if self.unknown_records > 0 {
+            " (partial)"
+        } else {
+            ""
+        };
+        format!("${usd:.6}{partial}")
+    }
+
     pub(crate) fn json(self) -> serde_json::Value {
         json!({
             "known_nanos_usd": self.known_nanos_usd,
@@ -142,17 +155,12 @@ impl CostTotals {
 
 impl fmt::Display for CostTotals {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.known_nanos_usd {
-            Some(nanos) => {
-                let usd = nanos as f64 / UsdNanos::NANOS_PER_USD as f64;
-                write!(f, "total cost: ${usd:.6}")?;
-                if self.unknown_records > 0 {
-                    f.write_str(" (partial)")?;
-                }
-            }
-            None => f.write_str("total cost: unknown")?,
-        }
-        write!(f, "\nrecords with unknown cost: {}", self.unknown_records)
+        write!(
+            f,
+            "total cost: {}\nrecords with unknown cost: {}",
+            self.amount_text(),
+            self.unknown_records
+        )
     }
 }
 
