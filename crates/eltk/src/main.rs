@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod config;
+mod config_command;
 mod machine;
 mod report;
 mod scan;
@@ -10,6 +11,7 @@ mod totals;
 
 use std::{env, process};
 
+use config_command::{ConfigOptions, config_help_text, parse_config_args, run_config};
 use machine::{MachineOptions, machine_help_text, parse_machine_args, run_machine};
 use report::{ReportOptions, parse_report_args, report_help_text, run_report};
 use scan::{ScanOptions, parse_scan_args, run_scan, scan_help_text};
@@ -28,6 +30,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<String, CliError> {
     match parse_command(args)? {
         Command::Help => Ok(help_text(env!("CARGO_PKG_VERSION"))),
         Command::Version => Ok(version_text(env!("CARGO_PKG_VERSION"))),
+        Command::ConfigHelp => Ok(config_help_text()),
+        Command::Config(options) => run_config(options),
         Command::MachineHelp => Ok(machine_help_text()),
         Command::Machine(options) => run_machine(options),
         Command::ReportHelp => Ok(report_help_text()),
@@ -41,6 +45,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<String, CliError> {
 enum Command {
     Help,
     Version,
+    ConfigHelp,
+    Config(ConfigOptions),
     MachineHelp,
     Machine(MachineOptions),
     ReportHelp,
@@ -88,6 +94,7 @@ fn parse_command(args: impl IntoIterator<Item = String>) -> Result<Command, CliE
     match arg.as_str() {
         "--help" | "-h" => Ok(Command::Help),
         "--version" | "-V" | "version" => Ok(Command::Version),
+        "config" => parse_config_args(args),
         "machine" => parse_machine_args(args),
         "report" => parse_report_args(args),
         "scan" => parse_scan_args(args),
@@ -103,7 +110,7 @@ fn version_text(version: &str) -> String {
 
 fn help_text(version: &str) -> String {
     format!(
-        "{program} {version}\n\n{product} token usage tracker.\n\nUsage: {program} [OPTIONS] [COMMAND]\n\nCommands:\n  machine       Print this machine's ID\n  report        Report stored usage totals\n  scan          Scan Claude Code usage records\n  version       Print version\n\nOptions:\n  -V, --version Print version\n  -h, --help    Print help",
+        "{program} {version}\n\n{product} token usage tracker.\n\nUsage: {program} [OPTIONS] [COMMAND]\n\nCommands:\n  config        Show or set the store path and scan sources\n  machine       Print this machine's ID\n  report        Report stored usage totals\n  scan          Scan Claude Code usage records\n  version       Print version\n\nOptions:\n  -V, --version Print version\n  -h, --help    Print help",
         program = eltk_core::CLI_NAME,
         product = eltk_core::PRODUCT_NAME
     )
@@ -122,6 +129,7 @@ mod tests {
     fn help_lists_supported_flags() {
         let help = help_text("0.0.0");
         assert!(help.starts_with("eltk 0.0.0"));
+        assert!(help.contains("config"));
         assert!(help.contains("machine"));
         assert!(help.contains("report"));
         assert!(help.contains("scan"));

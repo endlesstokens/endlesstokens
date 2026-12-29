@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use eltk_adapters::{claude_default_roots, claude_env_roots};
 use serde::Deserialize;
 
 use crate::CliError;
@@ -12,6 +13,7 @@ use crate::CliError;
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 struct FileConfig {
     store: Option<FileStoreConfig>,
+    adapters: Option<FileAdaptersConfig>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -20,23 +22,66 @@ struct FileStoreConfig {
     path: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+struct FileAdaptersConfig {
+    claude_code: Option<FileClaudeCodeConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+struct FileClaudeCodeConfig {
+    transcript_dirs: Option<Vec<PathBuf>>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct LoadedConfig {
     config: FileConfig,
     path: Option<PathBuf>,
 }
 
-pub(crate) fn load_config(explicit_path: Option<&Path>) -> Result<LoadedConfig, CliError> {
-    // The user's own config can point at their real usage history.
-    if explicit_path.is_none() && cfg!(debug_assertions) {
-        return Ok(LoadedConfig::default());
+impl LoadedConfig {
+    pub(crate) fn sets_store_path(&self) -> bool {
+        self.config
+            .store
+            .as_ref()
+            .is_some_and(|store| store.path.is_some())
     }
 
-    let Some(path) = explicit_path
+    fn transcript_dirs(&self) -> Vec<PathBuf> {
+        self.config
+            .adapters
+            .as_ref()
+            .and_then(|adapters| adapters.claude_code.as_ref())
+            .and_then(|claude| claude.transcript_dirs.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|path| resolve_config_relative_path(path, self.path.as_deref()))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ScanRootsOrigin {
+    CommandLine,
+    Environment,
+    ConfigFile,
+    Default,
+}
+
+/// The config file to use, or `None` when there is none to use.
+pub(crate) fn config_path(explicit_path: Option<&Path>) -> Option<PathBuf> {
+    // The user's own config can point at their real usage history.
+    if explicit_path.is_none() && cfg!(debug_assertions) {
+        return None;
+    }
+
+    explicit_path
         .map(Path::to_path_buf)
         .or_else(env_config_path)
         .or_else(default_config_path)
-    else {
+}
+
+pub(crate) fn load_config(explicit_path: Option<&Path>) -> Result<LoadedConfig, CliError> {
+    let Some(path) = config_path(explicit_path) else {
         return Ok(LoadedConfig::default());
     };
 
@@ -47,7 +92,11 @@ pub(crate) fn load_config(explicit_path: Option<&Path>) -> Result<LoadedConfig, 
     let content = fs::read_to_string(&path).map_err(|error| {
         CliError::runtime(format!("failed to read config {}: {error}", path.display()))
     })?;
-    let config = toml::from_str(&content).map_err(|error| {
+    parse_config(&content, path)
+}
+
+pub(crate) fn parse_config(content: &str, path: PathBuf) -> Result<LoadedConfig, CliError> {
+    let config = toml::from_str(content).map_err(|error| {
         CliError::runtime(format!(
             "failed to parse config {}: {error}",
             path.display()
@@ -58,6 +107,20 @@ pub(crate) fn load_config(explicit_path: Option<&Path>) -> Result<LoadedConfig, 
         config,
         path: Some(path),
     })
+}
+
+pub(crate) fn resolve_scan_roots(
+    explicit_roots: Vec<PathBuf>,
+    loaded_config: &LoadedConfig,
+) -> (Vec<PathBuf>, ScanRootsOrigin) {
+    [
+        (explicit_roots, ScanRootsOrigin::CommandLine),
+        (claude_env_roots(), ScanRootsOrigin::Environment),
+        (loaded_config.transcript_dirs(), ScanRootsOrigin::ConfigFile),
+    ]
+    .into_iter()
+    .find(|(roots, _)| !roots.is_empty())
+    .unwrap_or_else(|| (claude_default_roots(), ScanRootsOrigin::Default))
 }
 
 pub(crate) fn resolve_store_path(
@@ -88,6 +151,12 @@ pub(crate) fn resolve_store_path(
 }
 
 fn resolve_config_relative_path(path: &Path, config_path: Option<&Path>) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+
     if path.is_absolute() {
         return path.to_owned();
     }

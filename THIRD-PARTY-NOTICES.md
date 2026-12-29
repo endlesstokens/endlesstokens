@@ -8,12 +8,14 @@ EndlessTokens does not currently bundle third-party source code.
 - [bumpalo](https://crates.io/crates/bumpalo) - MIT OR Apache-2.0
 - [cc](https://crates.io/crates/cc) - MIT OR Apache-2.0
 - [cfg-if](https://crates.io/crates/cfg-if) - MIT OR Apache-2.0
+- [equivalent](https://crates.io/crates/equivalent) - Apache-2.0 OR MIT
 - [fallible-iterator](https://crates.io/crates/fallible-iterator) - MIT OR Apache-2.0
 - [fallible-streaming-iterator](https://crates.io/crates/fallible-streaming-iterator) - MIT OR Apache-2.0
 - [find-msvc-tools](https://crates.io/crates/find-msvc-tools) - MIT OR Apache-2.0
 - [foldhash](https://crates.io/crates/foldhash) - Zlib
 - [hashbrown](https://crates.io/crates/hashbrown) - MIT OR Apache-2.0
 - [hashlink](https://crates.io/crates/hashlink) - MIT OR Apache-2.0
+- [indexmap](https://crates.io/crates/indexmap) - Apache-2.0 OR MIT
 - [itoa](https://crates.io/crates/itoa) - MIT OR Apache-2.0
 - [js-sys](https://crates.io/crates/js-sys) - MIT OR Apache-2.0
 - [libsqlite3-sys](https://crates.io/crates/libsqlite3-sys) - MIT
@@ -38,7 +40,9 @@ EndlessTokens does not currently bundle third-party source code.
 - [thiserror-impl](https://crates.io/crates/thiserror-impl) - MIT OR Apache-2.0
 - [toml](https://crates.io/crates/toml) - MIT OR Apache-2.0
 - [toml_datetime](https://crates.io/crates/toml_datetime) - MIT OR Apache-2.0
+- [toml_edit](https://crates.io/crates/toml_edit) - MIT OR Apache-2.0
 - [toml_parser](https://crates.io/crates/toml_parser) - MIT OR Apache-2.0
+- [toml_writer](https://crates.io/crates/toml_writer) - MIT OR Apache-2.0
 - [unicode-ident](https://crates.io/crates/unicode-ident) - (MIT OR Apache-2.0) AND Unicode-3.0
 - [vcpkg](https://crates.io/crates/vcpkg) - MIT OR Apache-2.0
 - [wasm-bindgen](https://crates.io/crates/wasm-bindgen) - MIT OR Apache-2.0

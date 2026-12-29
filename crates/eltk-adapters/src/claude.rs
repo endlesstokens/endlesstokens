@@ -533,19 +533,27 @@ fn claude_roots(config: &ScanConfig) -> Vec<PathBuf> {
         return config.roots.clone();
     }
 
-    if let Some(config_dirs) = env::var_os("CLAUDE_CONFIG_DIR") {
-        let roots = config_dirs
-            .to_string_lossy()
-            .split(',')
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
-        if !roots.is_empty() {
-            return roots;
-        }
+    let roots = claude_env_roots();
+    if !roots.is_empty() {
+        return roots;
     }
 
+    claude_default_roots()
+}
+
+/// Roots listed in `CLAUDE_CONFIG_DIR`, or an empty list when it names none.
+pub fn claude_env_roots() -> Vec<PathBuf> {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .unwrap_or_default()
+        .to_string_lossy()
+        .split(',')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+pub fn claude_default_roots() -> Vec<PathBuf> {
     let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
